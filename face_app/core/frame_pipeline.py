@@ -1,0 +1,519 @@
+"""Frame pipeline with capture, detection, tracking, and effects (Stage 5)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import Callable, Optional, TYPE_CHECKING
+
+import numpy as np
+
+from .capture import CaptureService
+from .pipeline_state import PipelineState
+from .pipeline_types import FrameContext, FramePacket, make_identity_transform
+from .timing import RollingFPS, now_ms
+from ..detection.types import DetectionFrame
+from ..effects import AutoframeEffect, CensorEyesEffect, CensorFaceEffect, CensorMouthEffect, EffectChain
+from ..tracking.face_tracker import FaceTracker, TrackedFaceState
+
+if TYPE_CHECKING:
+    from .threading import DetectorWorker
+
+try:
+    import cv2
+except Exception:  # pragma: no cover - optional dependency
+    cv2 = None  # type: ignore[assignment]
+
+
+@dataclass
+class ControlsState:
+    """Container for UI-controlled settings."""
+
+    input_device_index: int = 0
+    input_width: int = 1280
+    input_height: int = 720
+    input_fps: int = 30
+    flip_horizontal: bool = True
+
+    autoframe_enable: bool = False
+    autoframe_zoom: float = 1.15
+    autoframe_follow_speed: float = 8.0
+    autoframe_zoom_speed: float = 6.0
+    autoframe_deadzone: float = 0.10
+    autoframe_offset_x: float = 0.0
+    autoframe_offset_y: float = -0.05
+    autoframe_target: str = "center"
+
+    censor_enable: bool = False
+    censor_mode: str = "face"
+    censor_method: str = "blur"
+    censor_strength: float = 12.0
+    censor_padding: float = 0.12
+    censor_shape: str = "oval"
+
+    detection_enable: bool = True
+    detection_fps: int = 20
+    detection_downscale: float = 1.0
+
+    tracking_enable: bool = True
+    tracking_grace_ms: int = 400
+    tracking_smooth_k: float = 12.0
+    tracking_max_speed: float = 2.0
+    tracking_region_pad: float = 0.08
+
+    debug_show_fps: bool = True
+    debug_show_overlay: bool = True
+    debug_show_landmarks: bool = True
+    debug_show_bbox: bool = True
+    debug_freeze_detection: bool = False
+    debug_show_tracked: bool = True
+    debug_show_regions: bool = True
+    debug_show_crop: bool = True
+    debug_show_deadzone: bool = True
+    debug_show_target: bool = True
+    debug_show_censor_rect: bool = True
+
+
+class FramePipeline:
+    """Pipeline that renders the latest captured frame with detection overlays."""
+
+    def __init__(
+        self,
+        get_controls_snapshot: Callable[[], ControlsState],
+        capture: CaptureService,
+        detector: Optional[DetectorWorker],
+    ) -> None:
+        self._get_controls_snapshot = get_controls_snapshot
+        self._capture = capture
+        self._detector = detector
+        self._fps = RollingFPS()
+        self._tracker = FaceTracker()
+        self._frame_index = 0
+
+        self._fx_autoframe = AutoframeEffect()
+        self._fx_censor_face = CensorFaceEffect()
+        self._fx_censor_eyes = CensorEyesEffect()
+        self._fx_censor_mouth = CensorMouthEffect()
+
+    def set_detector(self, detector: Optional[DetectorWorker]) -> None:
+        self._detector = detector
+
+    def tick(self, dt: float) -> np.ndarray:
+        self._frame_index += 1
+        controls = self._get_controls_snapshot()
+        pipeline_fps = self._fps.update(dt)
+
+        frame, capture_ts = self._capture.read_latest()
+        if frame is None:
+            return self._placeholder_frame(controls, pipeline_fps, self._capture.last_error())
+
+        if cv2 is None:
+            return frame
+
+        if controls.flip_horizontal:
+            output = cv2.flip(frame, 1)
+        else:
+            output = frame.copy()
+
+        now = now_ms()
+
+        detection_frame: Optional[DetectionFrame] = None
+        detect_status = None
+        detect_fps = None
+        detect_age = None
+
+        if self._detector is None:
+            detect_status = "Detect: unavailable"
+        else:
+            detection_frame = self._detector.get_latest()
+            status = self._detector.get_status()
+            detect_fps = status.get("detect_fps")
+            last_error = status.get("last_error")
+            if last_error:
+                detect_status = f"Detect error: {last_error}"
+
+            if not controls.detection_enable:
+                detect_status = "Detect: disabled"
+                detection_frame = None
+                detect_fps = None
+            elif controls.debug_freeze_detection:
+                detect_status = "Detect: frozen"
+
+            if detection_frame is not None:
+                detect_age = max(0, now - detection_frame.timestamp_ms)
+            elif detect_status is None:
+                detect_status = "Detect: no result"
+
+        tracked_state: Optional[TrackedFaceState] = None
+        tracking_status = None
+        if controls.tracking_enable:
+            tracked_state = self._tracker.update(detection_frame, now, dt, controls)
+            if tracked_state.valid:
+                tracking_status = "Track: STALE" if tracked_state.stale else "Track: OK"
+            else:
+                tracking_status = "Track: LOST"
+        else:
+            self._tracker.reset()
+            tracking_status = "Track: disabled"
+
+        active_effects = self._build_effects_list(controls)
+        effect_names = [effect.name for effect in active_effects]
+
+        packet = FramePacket(
+            frame_bgr=output,
+            transform=make_identity_transform(output.shape[1], output.shape[0]),
+        )
+        ctx = FrameContext(
+            dt=dt,
+            now_ms=now,
+            frame_index=self._frame_index,
+            render_fps=pipeline_fps,
+            detect_fps=detect_fps,
+            detect_age_ms=detect_age,
+            tracking_age_ms=tracked_state.age_ms if tracked_state and tracked_state.valid else None,
+        )
+        state = PipelineState(
+            detections=detection_frame,
+            tracked=tracked_state if tracked_state and tracked_state.valid else None,
+            capture_timestamp_ms=capture_ts,
+            detection_timestamp_ms=detection_frame.timestamp_ms if detection_frame else None,
+            tracking_timestamp_ms=tracked_state.timestamp_ms if tracked_state and tracked_state.valid else None,
+        )
+
+        packet = EffectChain(active_effects).apply(packet, ctx, state, controls)
+
+        if controls.debug_show_overlay:
+            self._draw_overlay(
+                packet.frame_bgr,
+                controls,
+                pipeline_fps,
+                detection_frame,
+                detect_fps,
+                detect_age,
+                detect_status,
+                tracked_state,
+                tracking_status,
+                effect_names,
+                state,
+                packet.transform,
+            )
+
+        return packet.frame_bgr
+
+    def _build_effects_list(self, controls: ControlsState) -> list:
+        effects = []
+        if controls.autoframe_enable:
+            effects.append(self._fx_autoframe)
+
+        if controls.censor_enable:
+            mode = controls.censor_mode
+            if mode == "face":
+                effects.append(self._fx_censor_face)
+            elif mode == "eyes":
+                effects.append(self._fx_censor_eyes)
+            elif mode == "mouth":
+                effects.append(self._fx_censor_mouth)
+
+        return effects
+
+    def _placeholder_frame(self, controls: ControlsState, pipeline_fps: float, error: str) -> np.ndarray:
+        width = max(320, int(controls.input_width))
+        height = max(240, int(controls.input_height))
+
+        frame = np.zeros((height, width, 3), dtype=np.uint8)
+        frame[:, :] = (0, 0, 0)
+
+        if cv2 is None:
+            return frame
+
+        lines = [
+            "Stage 6: Autoframe",
+            "Camera stopped / no frame",
+        ]
+        if error:
+            lines.append(f"Error: {error}")
+        lines.append(f"Pipeline FPS: {pipeline_fps:0.1f}")
+
+        y = 38
+        for line in lines:
+            cv2.putText(
+                frame,
+                line,
+                (20, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (200, 200, 200),
+                1,
+                cv2.LINE_AA,
+            )
+            y += 28
+
+        return frame
+
+    def _draw_overlay(
+        self,
+        frame: np.ndarray,
+        controls: ControlsState,
+        pipeline_fps: float,
+        detection_frame: Optional[DetectionFrame],
+        detect_fps: Optional[float],
+        detect_age: Optional[int],
+        detect_status: Optional[str],
+        tracked_state: Optional[TrackedFaceState],
+        tracking_status: Optional[str],
+        effect_names: list[str],
+        state: PipelineState,
+        transform,
+    ) -> None:
+        height, width = frame.shape[:2]
+
+        lines = [
+            "Stage 6: Autoframe",
+            f"Pipeline FPS: {pipeline_fps:0.1f}",
+        ]
+        if detect_fps is not None:
+            lines.append(f"Detect FPS: {detect_fps:0.1f}")
+        if detect_age is not None:
+            lines.append(f"Detect age: {detect_age} ms")
+        if detect_status:
+            lines.append(detect_status)
+
+        if tracking_status:
+            lines.append(tracking_status)
+        if tracked_state and tracked_state.valid:
+            lines.append(f"Track age: {tracked_state.age_ms} ms")
+            lines.append(f"Track face: {tracked_state.face_index}")
+
+        if effect_names:
+            lines.append(f"FX: {', '.join(effect_names)}")
+        else:
+            lines.append("FX: (none)")
+        if controls.autoframe_enable:
+            lines.append(f"Autoframe: ON (Zoom {controls.autoframe_zoom:0.2f})")
+        else:
+            lines.append("Autoframe: OFF")
+
+        if controls.censor_enable:
+            lines.append(
+                f"Censor: {controls.censor_mode} {controls.censor_method} {controls.censor_shape} "
+                f"(strength {controls.censor_strength:0.1f}, pad {controls.censor_padding:0.2f})"
+            )
+
+        y = 28
+        for line in lines:
+            cv2.putText(
+                frame,
+                line,
+                (20, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            y += 22
+
+        if detection_frame is not None:
+            for face_index, face in enumerate(detection_frame.faces):
+                if controls.debug_show_bbox:
+                    rect = _map_norm_rect_to_output_px(face.bbox_norm, transform)
+                    if rect is not None:
+                        x0, y0, x1, y1 = rect
+                        cv2.rectangle(frame, (x0, y0), (x1, y1), (0, 255, 255), 2)
+                        cv2.putText(
+                            frame,
+                            f"Face {face_index}",
+                            (x0, max(0, y0 - 6)),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.5,
+                            (0, 255, 255),
+                            1,
+                            cv2.LINE_AA,
+                        )
+
+                if controls.debug_show_landmarks:
+                    for lx, ly in face.landmarks_2d:
+                        pt = _map_norm_point_to_output_px(lx, ly, transform)
+                        if pt is None:
+                            continue
+                        px, py = pt
+                        cv2.circle(frame, (px, py), 1, (0, 255, 0), -1)
+
+        if tracked_state and tracked_state.valid:
+            if controls.debug_show_tracked:
+                color = (0, 200, 255) if tracked_state.stale else (255, 0, 255)
+                rect = _map_norm_rect_to_output_px(tracked_state.bbox_norm, transform)
+                if rect is not None:
+                    x0, y0, x1, y1 = rect
+                    cv2.rectangle(frame, (x0, y0), (x1, y1), color, 2)
+                center = _map_norm_point_to_output_px(
+                    tracked_state.center_norm[0],
+                    tracked_state.center_norm[1],
+                    transform,
+                )
+                if center is not None:
+                    cx, cy = center
+                    cv2.circle(frame, (cx, cy), 4, color, 2)
+
+            if controls.debug_show_regions:
+                left = _map_norm_rect_to_output_px(tracked_state.left_eye_rect_norm, transform)
+                right = _map_norm_rect_to_output_px(tracked_state.right_eye_rect_norm, transform)
+                mouth = _map_norm_rect_to_output_px(tracked_state.mouth_rect_norm, transform)
+                if left is not None:
+                    cv2.rectangle(frame, (left[0], left[1]), (left[2], left[3]), (0, 255, 0), 1)
+                if right is not None:
+                    cv2.rectangle(frame, (right[0], right[1]), (right[2], right[3]), (0, 180, 255), 1)
+                if mouth is not None:
+                    cv2.rectangle(frame, (mouth[0], mouth[1]), (mouth[2], mouth[3]), (255, 0, 0), 1)
+
+        if controls.autoframe_enable:
+            target_norm = state.notes.get("autoframe_target_norm")
+            if target_norm and controls.debug_show_target:
+                pt = _map_norm_point_to_output_px(target_norm[0], target_norm[1], transform)
+                if pt is not None:
+                    tx, ty = pt
+                    cv2.circle(frame, (tx, ty), 6, (255, 255, 0), 2)
+
+            crop_norm = state.notes.get("autoframe_crop_norm")
+            if crop_norm and controls.debug_show_crop:
+                if transform.crop_rect_px is None:
+                    rect = _map_norm_rect_to_output_px(crop_norm, transform)
+                    if rect is not None:
+                        x0, y0, x1, y1 = rect
+                        cv2.rectangle(frame, (x0, y0), (x1, y1), (255, 200, 0), 1)
+
+            dz_norm = state.notes.get("autoframe_deadzone_norm")
+            if dz_norm and controls.debug_show_deadzone:
+                rect = _map_norm_rect_to_output_px(dz_norm, transform)
+                if rect is not None:
+                    x0, y0, x1, y1 = rect
+                    cv2.rectangle(frame, (x0, y0), (x1, y1), (255, 255, 0), 1)
+
+        if controls.debug_show_censor_rect:
+            _draw_censor_rects(frame, state)
+
+
+def rect_norm_to_px(rect: tuple[float, float, float, float], width: int, height: int) -> tuple[int, int, int, int]:
+    x, y, w, h = rect
+    x0 = int(max(0.0, min(1.0, x)) * width)
+    y0 = int(max(0.0, min(1.0, y)) * height)
+    x1 = int(max(0.0, min(1.0, x + w)) * width)
+    y1 = int(max(0.0, min(1.0, y + h)) * height)
+    return (x0, y0, x1, y1)
+
+
+def clone_controls(state: ControlsState) -> ControlsState:
+    """Return a shallow copy of ControlsState."""
+    return replace(state)
+
+
+def _map_norm_point_to_output_px(
+    x_norm: float,
+    y_norm: float,
+    transform,
+) -> Optional[tuple[int, int]]:
+    src_w, src_h = transform.src_size
+    dst_w, dst_h = transform.dst_size
+    if src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0:
+        return None
+
+    abs_x = x_norm * src_w
+    abs_y = y_norm * src_h
+
+    if transform.crop_rect_px is None:
+        out_x = x_norm * dst_w
+        out_y = y_norm * dst_h
+    else:
+        crop_x, crop_y, crop_w, crop_h = transform.crop_rect_px
+        if crop_w <= 0 or crop_h <= 0:
+            return None
+        out_x = (abs_x - crop_x) / crop_w * dst_w
+        out_y = (abs_y - crop_y) / crop_h * dst_h
+
+    if out_x < 0 or out_x >= dst_w or out_y < 0 or out_y >= dst_h:
+        return None
+
+    return (int(out_x), int(out_y))
+
+
+def _map_norm_rect_to_output_px(
+    rect_norm: tuple[float, float, float, float],
+    transform,
+) -> Optional[tuple[int, int, int, int]]:
+    src_w, src_h = transform.src_size
+    dst_w, dst_h = transform.dst_size
+    if src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0:
+        return None
+
+    x, y, w, h = rect_norm
+    abs_x = x * src_w
+    abs_y = y * src_h
+    abs_w = w * src_w
+    abs_h = h * src_h
+
+    if transform.crop_rect_px is None:
+        out_x = x * dst_w
+        out_y = y * dst_h
+        out_w = w * dst_w
+        out_h = h * dst_h
+    else:
+        crop_x, crop_y, crop_w, crop_h = transform.crop_rect_px
+        if crop_w <= 0 or crop_h <= 0:
+            return None
+        out_x = (abs_x - crop_x) / crop_w * dst_w
+        out_y = (abs_y - crop_y) / crop_h * dst_h
+        out_w = abs_w / crop_w * dst_w
+        out_h = abs_h / crop_h * dst_h
+
+    x0 = max(0, int(out_x))
+    y0 = max(0, int(out_y))
+    x1 = min(dst_w, int(out_x + out_w))
+    y1 = min(dst_h, int(out_y + out_h))
+
+    if x1 <= x0 or y1 <= y0:
+        return None
+
+    return (x0, y0, x1, y1)
+
+
+def _draw_rect_outline(frame: np.ndarray, rect: tuple[int, int, int, int], color: tuple[int, int, int]) -> None:
+    x, y, w, h = rect
+    x0 = int(x)
+    y0 = int(y)
+    x1 = int(x + w)
+    y1 = int(y + h)
+    cv2.rectangle(frame, (x0, y0), (x1, y1), color, 1)
+
+
+def _draw_oval_outline(frame: np.ndarray, rect: tuple[int, int, int, int], color: tuple[int, int, int]) -> None:
+    x, y, w, h = rect
+    center = (int(x + w / 2), int(y + h / 2))
+    axes = (max(1, int(w / 2)), max(1, int(h / 2)))
+    cv2.ellipse(frame, center, axes, 0, 0, 360, color, 1)
+
+
+def _iter_censor_rects(state: PipelineState) -> list[tuple[tuple[int, int, int, int], str]]:
+    rects: list[tuple[tuple[int, int, int, int], str]] = []
+
+    face_rect = state.notes.get("censor_face_rect_px")
+    if face_rect:
+        rects.append((face_rect, state.notes.get("censor_face_shape", "rect")))
+
+    eyes_rects = state.notes.get("censor_eyes_rects_px")
+    if eyes_rects:
+        shape = state.notes.get("censor_eyes_shape", "rect")
+        for rect in eyes_rects:
+            rects.append((rect, shape))
+
+    mouth_rect = state.notes.get("censor_mouth_rect_px")
+    if mouth_rect:
+        rects.append((mouth_rect, state.notes.get("censor_mouth_shape", "rect")))
+
+    return rects
+
+
+def _draw_censor_rects(frame: np.ndarray, state: PipelineState) -> None:
+    rects = _iter_censor_rects(state)
+    for rect, shape in rects:
+        _draw_rect_outline(frame, rect, (0, 255, 255))
+        if shape == "oval":
+            _draw_oval_outline(frame, rect, (0, 255, 255))

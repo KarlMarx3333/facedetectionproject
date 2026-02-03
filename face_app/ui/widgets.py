@@ -1,0 +1,455 @@
+"""UI widgets for Face App."""
+
+from __future__ import annotations
+
+from typing import Callable, Iterable, Optional
+
+import numpy as np
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QImage, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..core.frame_pipeline import ControlsState, clone_controls
+
+
+class PreviewWidget(QWidget):
+    """Preview widget that renders numpy frames."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._label = QLabel("", self)
+        self._label.setAlignment(Qt.AlignCenter)
+        self._label.setStyleSheet("background-color: black;")
+        self._label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._label)
+
+    def set_frame(self, frame_bgr: Optional[np.ndarray], overlay_lines: Optional[Iterable[str]] = None) -> None:
+        if frame_bgr is None:
+            frame_bgr = np.zeros((360, 640, 3), dtype=np.uint8)
+
+        frame_bgr = np.ascontiguousarray(frame_bgr)
+        rgb = np.ascontiguousarray(frame_bgr[:, :, ::-1])
+        height, width = rgb.shape[:2]
+        bytes_per_line = rgb.strides[0]
+
+        image = QImage(rgb.data, width, height, bytes_per_line, QImage.Format_RGB888).copy()
+
+        if overlay_lines:
+            self._draw_overlay(image, list(overlay_lines))
+
+        pixmap = QPixmap.fromImage(image)
+        target_size = self._label.size()
+        if target_size.width() > 0 and target_size.height() > 0:
+            pixmap = pixmap.scaled(target_size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+        self._label.setPixmap(pixmap)
+
+    def _draw_overlay(self, image: QImage, lines: list[str]) -> None:
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.TextAntialiasing, True)
+        painter.setPen(QPen(Qt.white))
+
+        x = 18
+        y = 28
+        for line in lines:
+            painter.drawText(x, y, line)
+            y += 22
+
+        painter.end()
+
+
+class ControlsWidget(QWidget):
+    """Control panel with camera inputs and detection settings."""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        on_start_camera: Optional[Callable[[ControlsState], None]] = None,
+        on_stop_camera: Optional[Callable[[], None]] = None,
+        on_restart_camera: Optional[Callable[[ControlsState], None]] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._state = ControlsState()
+        self._on_start_camera = on_start_camera
+        self._on_stop_camera = on_stop_camera
+        self._on_restart_camera = on_restart_camera
+
+        self._ui_fps_label = QLabel("UI FPS: --")
+        self._camera_status_label = QLabel("Camera: idle")
+        self._camera_status_label.setWordWrap(True)
+        self._detection_status_label = QLabel("Detection: idle")
+        self._detection_status_label.setWordWrap(True)
+
+        self._resolution_presets = {
+            "640x480": (640, 480),
+            "1280x720": (1280, 720),
+        }
+        self._downscale_presets = {
+            "1.0x": 1.0,
+            "0.75x": 0.75,
+            "0.5x": 0.5,
+        }
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self._build_input_group())
+        layout.addWidget(self._build_detection_group())
+        layout.addWidget(self._build_tracking_group())
+        layout.addWidget(self._build_autoframe_group())
+        layout.addWidget(self._build_censor_group())
+        layout.addWidget(self._build_debug_group())
+        layout.addStretch(1)
+
+        self.setMinimumWidth(320)
+
+    def get_controls_snapshot(self) -> ControlsState:
+        return clone_controls(self._state)
+
+    def set_ui_fps(self, fps: float) -> None:
+        self._ui_fps_label.setText(f"UI FPS: {fps:0.1f}")
+
+    def set_camera_status(self, text: str) -> None:
+        self._camera_status_label.setText(text)
+
+    def set_detection_status(self, text: str) -> None:
+        self._detection_status_label.setText(text)
+
+    def _set_attr(self, name: str, value) -> None:
+        setattr(self._state, name, value)
+
+    def _build_input_group(self) -> QGroupBox:
+        group = QGroupBox("Input")
+        layout = QFormLayout(group)
+
+        device_combo = QComboBox()
+        device_combo.addItems([str(i) for i in range(6)])
+        device_combo.setCurrentText(str(self._state.input_device_index))
+        device_combo.currentTextChanged.connect(
+            lambda value: self._set_attr("input_device_index", int(value))
+        )
+
+        resolution_combo = QComboBox()
+        for label in self._resolution_presets.keys():
+            resolution_combo.addItem(label)
+        current_label = f"{self._state.input_width}x{self._state.input_height}"
+        if current_label in self._resolution_presets:
+            resolution_combo.setCurrentText(current_label)
+        else:
+            resolution_combo.setCurrentIndex(0)
+            self._apply_resolution(resolution_combo.currentText())
+        resolution_combo.currentTextChanged.connect(self._apply_resolution)
+
+        fps_combo = QComboBox()
+        fps_combo.addItems(["30", "60"])
+        fps_combo.setCurrentText(str(self._state.input_fps))
+        fps_combo.currentTextChanged.connect(lambda value: self._set_attr("input_fps", int(value)))
+
+        flip = QCheckBox("Flip Horizontal")
+        flip.setChecked(self._state.flip_horizontal)
+        flip.toggled.connect(lambda value: self._set_attr("flip_horizontal", bool(value)))
+
+        button_row = QWidget()
+        button_layout = QHBoxLayout(button_row)
+        button_layout.setContentsMargins(0, 0, 0, 0)
+
+        start_button = QPushButton("Start")
+        start_button.clicked.connect(self._handle_start)
+        stop_button = QPushButton("Stop")
+        stop_button.clicked.connect(self._handle_stop)
+        restart_button = QPushButton("Restart")
+        restart_button.clicked.connect(self._handle_restart)
+
+        button_layout.addWidget(start_button)
+        button_layout.addWidget(stop_button)
+        button_layout.addWidget(restart_button)
+
+        layout.addRow("Device", device_combo)
+        layout.addRow("Resolution", resolution_combo)
+        layout.addRow("FPS", fps_combo)
+        layout.addRow("", flip)
+        layout.addRow("", button_row)
+        layout.addRow("Status", self._camera_status_label)
+
+        return group
+
+    def _build_detection_group(self) -> QGroupBox:
+        group = QGroupBox("Detection")
+        layout = QFormLayout(group)
+
+        enable = QCheckBox("Enable")
+        enable.setChecked(self._state.detection_enable)
+        enable.toggled.connect(lambda value: self._set_attr("detection_enable", bool(value)))
+
+        fps = QSpinBox()
+        fps.setRange(5, 60)
+        fps.setValue(self._state.detection_fps)
+        fps.valueChanged.connect(lambda value: self._set_attr("detection_fps", int(value)))
+
+        downscale = QComboBox()
+        for label in self._downscale_presets.keys():
+            downscale.addItem(label)
+        downscale.setCurrentText("1.0x")
+        downscale.currentTextChanged.connect(self._apply_downscale)
+
+        freeze = QCheckBox("Freeze Detection")
+        freeze.setChecked(self._state.debug_freeze_detection)
+        freeze.toggled.connect(lambda value: self._set_attr("debug_freeze_detection", bool(value)))
+
+        layout.addRow("", enable)
+        layout.addRow("FPS", fps)
+        layout.addRow("Downscale", downscale)
+        layout.addRow("", freeze)
+        layout.addRow("Status", self._detection_status_label)
+
+        return group
+
+    def _build_tracking_group(self) -> QGroupBox:
+        group = QGroupBox("Tracking")
+        layout = QFormLayout(group)
+
+        enable = QCheckBox("Enable")
+        enable.setChecked(self._state.tracking_enable)
+        enable.toggled.connect(lambda value: self._set_attr("tracking_enable", bool(value)))
+
+        grace = QSpinBox()
+        grace.setRange(0, 2000)
+        grace.setValue(self._state.tracking_grace_ms)
+        grace.valueChanged.connect(lambda value: self._set_attr("tracking_grace_ms", int(value)))
+
+        smooth_k = QDoubleSpinBox()
+        smooth_k.setRange(1.0, 30.0)
+        smooth_k.setSingleStep(0.5)
+        smooth_k.setDecimals(1)
+        smooth_k.setValue(self._state.tracking_smooth_k)
+        smooth_k.valueChanged.connect(lambda value: self._set_attr("tracking_smooth_k", float(value)))
+
+        max_speed = QDoubleSpinBox()
+        max_speed.setRange(0.1, 5.0)
+        max_speed.setSingleStep(0.1)
+        max_speed.setDecimals(2)
+        max_speed.setValue(self._state.tracking_max_speed)
+        max_speed.valueChanged.connect(lambda value: self._set_attr("tracking_max_speed", float(value)))
+
+        region_pad = QDoubleSpinBox()
+        region_pad.setRange(0.0, 0.25)
+        region_pad.setSingleStep(0.01)
+        region_pad.setDecimals(2)
+        region_pad.setValue(self._state.tracking_region_pad)
+        region_pad.valueChanged.connect(lambda value: self._set_attr("tracking_region_pad", float(value)))
+
+        layout.addRow("", enable)
+        layout.addRow("Grace (ms)", grace)
+        layout.addRow("Smooth k", smooth_k)
+        layout.addRow("Max speed", max_speed)
+        layout.addRow("Region pad", region_pad)
+
+        return group
+
+    def _apply_resolution(self, label: str) -> None:
+        if label not in self._resolution_presets:
+            return
+        width, height = self._resolution_presets[label]
+        self._set_attr("input_width", width)
+        self._set_attr("input_height", height)
+
+    def _apply_downscale(self, label: str) -> None:
+        if label not in self._downscale_presets:
+            return
+        self._set_attr("detection_downscale", float(self._downscale_presets[label]))
+
+    def _handle_start(self) -> None:
+        if self._on_start_camera:
+            self._on_start_camera(self.get_controls_snapshot())
+
+    def _handle_stop(self) -> None:
+        if self._on_stop_camera:
+            self._on_stop_camera()
+
+    def _handle_restart(self) -> None:
+        if self._on_restart_camera:
+            self._on_restart_camera(self.get_controls_snapshot())
+
+    def _build_autoframe_group(self) -> QGroupBox:
+        group = QGroupBox("Auto-frame")
+        layout = QFormLayout(group)
+
+        enable = QCheckBox("Enable")
+        enable.setChecked(self._state.autoframe_enable)
+        enable.toggled.connect(lambda value: self._set_attr("autoframe_enable", bool(value)))
+
+        zoom = QDoubleSpinBox()
+        zoom.setRange(1.0, 3.0)
+        zoom.setSingleStep(0.05)
+        zoom.setDecimals(2)
+        zoom.setValue(self._state.autoframe_zoom)
+        zoom.valueChanged.connect(lambda value: self._set_attr("autoframe_zoom", float(value)))
+
+        follow_speed = QDoubleSpinBox()
+        follow_speed.setRange(1.0, 30.0)
+        follow_speed.setSingleStep(0.5)
+        follow_speed.setDecimals(1)
+        follow_speed.setValue(self._state.autoframe_follow_speed)
+        follow_speed.valueChanged.connect(lambda value: self._set_attr("autoframe_follow_speed", float(value)))
+
+        zoom_speed = QDoubleSpinBox()
+        zoom_speed.setRange(1.0, 30.0)
+        zoom_speed.setSingleStep(0.5)
+        zoom_speed.setDecimals(1)
+        zoom_speed.setValue(self._state.autoframe_zoom_speed)
+        zoom_speed.valueChanged.connect(lambda value: self._set_attr("autoframe_zoom_speed", float(value)))
+
+        deadzone = QDoubleSpinBox()
+        deadzone.setRange(0.0, 0.5)
+        deadzone.setSingleStep(0.01)
+        deadzone.setDecimals(2)
+        deadzone.setValue(self._state.autoframe_deadzone)
+        deadzone.valueChanged.connect(lambda value: self._set_attr("autoframe_deadzone", float(value)))
+
+        offset_x = QDoubleSpinBox()
+        offset_x.setRange(-0.5, 0.5)
+        offset_x.setSingleStep(0.01)
+        offset_x.setDecimals(2)
+        offset_x.setValue(self._state.autoframe_offset_x)
+        offset_x.valueChanged.connect(lambda value: self._set_attr("autoframe_offset_x", float(value)))
+
+        offset_y = QDoubleSpinBox()
+        offset_y.setRange(-0.5, 0.5)
+        offset_y.setSingleStep(0.01)
+        offset_y.setDecimals(2)
+        offset_y.setValue(self._state.autoframe_offset_y)
+        offset_y.valueChanged.connect(lambda value: self._set_attr("autoframe_offset_y", float(value)))
+
+        target = QComboBox()
+        target.addItems(["center", "nose"])
+        target.setCurrentText(self._state.autoframe_target)
+        target.currentTextChanged.connect(lambda value: self._set_attr("autoframe_target", str(value)))
+
+        layout.addRow("", enable)
+        layout.addRow("Zoom", zoom)
+        layout.addRow("Follow Speed", follow_speed)
+        layout.addRow("Zoom Speed", zoom_speed)
+        layout.addRow("Deadzone", deadzone)
+        layout.addRow("Offset X", offset_x)
+        layout.addRow("Offset Y", offset_y)
+        layout.addRow("Target", target)
+
+        return group
+
+    def _build_censor_group(self) -> QGroupBox:
+        group = QGroupBox("Censor")
+        layout = QFormLayout(group)
+
+        enable = QCheckBox("Enable")
+        enable.setChecked(self._state.censor_enable)
+        enable.toggled.connect(lambda value: self._set_attr("censor_enable", bool(value)))
+
+        mode = QComboBox()
+        mode.addItems(["face", "eyes", "mouth"])
+        mode.setCurrentText(self._state.censor_mode)
+        mode.currentTextChanged.connect(lambda value: self._set_attr("censor_mode", str(value)))
+
+        method = QComboBox()
+        method.addItems(["blur", "pixelate", "solid", "bar"])
+        method.setCurrentText(self._state.censor_method)
+        method.currentTextChanged.connect(lambda value: self._set_attr("censor_method", str(value)))
+
+        shape = QComboBox()
+        shape.addItems(["rect", "oval"])
+        shape.setCurrentText(self._state.censor_shape)
+        shape.currentTextChanged.connect(lambda value: self._set_attr("censor_shape", str(value)))
+
+        strength = QDoubleSpinBox()
+        strength.setRange(1.0, 50.0)
+        strength.setSingleStep(1.0)
+        strength.setDecimals(1)
+        strength.setValue(self._state.censor_strength)
+        strength.valueChanged.connect(lambda value: self._set_attr("censor_strength", float(value)))
+
+        padding = QDoubleSpinBox()
+        padding.setRange(0.0, 0.5)
+        padding.setSingleStep(0.01)
+        padding.setDecimals(2)
+        padding.setValue(self._state.censor_padding)
+        padding.valueChanged.connect(lambda value: self._set_attr("censor_padding", float(value)))
+
+        layout.addRow("", enable)
+        layout.addRow("Mode", mode)
+        layout.addRow("Method", method)
+        layout.addRow("Shape", shape)
+        layout.addRow("Strength", strength)
+        layout.addRow("Padding", padding)
+
+        return group
+
+    def _build_debug_group(self) -> QGroupBox:
+        group = QGroupBox("Debug")
+        layout = QFormLayout(group)
+
+        show_fps = QCheckBox("Show FPS")
+        show_fps.setChecked(self._state.debug_show_fps)
+        show_fps.toggled.connect(lambda value: self._set_attr("debug_show_fps", bool(value)))
+
+        show_overlay = QCheckBox("Show Overlay")
+        show_overlay.setChecked(self._state.debug_show_overlay)
+        show_overlay.toggled.connect(lambda value: self._set_attr("debug_show_overlay", bool(value)))
+
+        show_landmarks = QCheckBox("Show Landmarks")
+        show_landmarks.setChecked(self._state.debug_show_landmarks)
+        show_landmarks.toggled.connect(lambda value: self._set_attr("debug_show_landmarks", bool(value)))
+
+        show_bbox = QCheckBox("Show BBox")
+        show_bbox.setChecked(self._state.debug_show_bbox)
+        show_bbox.toggled.connect(lambda value: self._set_attr("debug_show_bbox", bool(value)))
+
+        show_tracked = QCheckBox("Show Tracked")
+        show_tracked.setChecked(self._state.debug_show_tracked)
+        show_tracked.toggled.connect(lambda value: self._set_attr("debug_show_tracked", bool(value)))
+
+        show_regions = QCheckBox("Show Eye/Mouth")
+        show_regions.setChecked(self._state.debug_show_regions)
+        show_regions.toggled.connect(lambda value: self._set_attr("debug_show_regions", bool(value)))
+
+        show_censor = QCheckBox("Show Censor Rect")
+        show_censor.setChecked(self._state.debug_show_censor_rect)
+        show_censor.toggled.connect(lambda value: self._set_attr("debug_show_censor_rect", bool(value)))
+
+        show_crop = QCheckBox("Show Crop")
+        show_crop.setChecked(self._state.debug_show_crop)
+        show_crop.toggled.connect(lambda value: self._set_attr("debug_show_crop", bool(value)))
+
+        show_deadzone = QCheckBox("Show Deadzone")
+        show_deadzone.setChecked(self._state.debug_show_deadzone)
+        show_deadzone.toggled.connect(lambda value: self._set_attr("debug_show_deadzone", bool(value)))
+
+        show_target = QCheckBox("Show Target")
+        show_target.setChecked(self._state.debug_show_target)
+        show_target.toggled.connect(lambda value: self._set_attr("debug_show_target", bool(value)))
+
+        layout.addRow("", show_fps)
+        layout.addRow("", show_overlay)
+        layout.addRow("", show_landmarks)
+        layout.addRow("", show_bbox)
+        layout.addRow("", show_tracked)
+        layout.addRow("", show_regions)
+        layout.addRow("", show_censor)
+        layout.addRow("", show_crop)
+        layout.addRow("", show_deadzone)
+        layout.addRow("", show_target)
+        layout.addRow("", self._ui_fps_label)
+
+        return group

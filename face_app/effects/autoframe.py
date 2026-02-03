@@ -1,0 +1,233 @@
+"""Auto-frame effect implementation."""
+
+from __future__ import annotations
+
+import math
+from typing import Optional, Tuple
+
+from .base import Effect
+from ..core.pipeline_state import PipelineState
+from ..core.pipeline_types import FrameContext, FramePacket
+from ..detection.types import FaceDetection
+from ..tracking.face_tracker import TrackedFaceState
+
+try:
+    import cv2
+except Exception:  # pragma: no cover - optional dependency
+    cv2 = None  # type: ignore[assignment]
+
+
+class AutoframeEffect(Effect):
+    """Auto-frame effect with smooth crop/zoom and deadzone."""
+
+    name = "Autoframe"
+
+    def __init__(self) -> None:
+        self._have_state = False
+        self._cx_px = 0.0
+        self._cy_px = 0.0
+        self._cw_px = 0.0
+        self._ch_px = 0.0
+        self._last_face_ms: Optional[int] = None
+
+    def apply(self, packet: FramePacket, ctx: FrameContext, state: PipelineState, controls) -> FramePacket:
+        if cv2 is None:
+            return packet
+
+        frame = packet.frame_bgr
+        height, width = frame.shape[:2]
+
+        target_info = self._select_target_info(state, ctx, controls)
+        target_norm, face_visible, hold_center = target_info
+
+        if target_norm is None:
+            if self._have_state:
+                target_x = self._cx_px
+                target_y = self._cy_px
+            else:
+                target_x = width * 0.5
+                target_y = height * 0.5
+        else:
+            target_x = target_norm[0] * width
+            target_y = target_norm[1] * height
+
+        offset_x = float(getattr(controls, "autoframe_offset_x", 0.0))
+        offset_y = float(getattr(controls, "autoframe_offset_y", 0.0))
+        target_x += offset_x * width
+        target_y += offset_y * height
+
+        zoom = max(1.0, float(getattr(controls, "autoframe_zoom", 1.0)))
+        if not face_visible and not hold_center:
+            zoom = 1.0
+
+        desired_cw = width / zoom
+        desired_ch = height / zoom
+
+        follow_speed = float(getattr(controls, "autoframe_follow_speed", 8.0))
+        zoom_speed = float(getattr(controls, "autoframe_zoom_speed", 6.0))
+        deadzone = clamp(float(getattr(controls, "autoframe_deadzone", 0.1)), 0.0, 0.5)
+
+        if not self._have_state:
+            self._cx_px = target_x
+            self._cy_px = target_y
+            self._cw_px = desired_cw
+            self._ch_px = desired_ch
+            self._have_state = True
+
+        dz_w = desired_cw * deadzone
+        dz_h = desired_ch * deadzone
+        dz_x0 = self._cx_px - dz_w * 0.5
+        dz_y0 = self._cy_px - dz_h * 0.5
+        dz_x1 = dz_x0 + dz_w
+        dz_y1 = dz_y0 + dz_h
+
+        desired_cx = self._cx_px if hold_center else target_x
+        desired_cy = self._cy_px if hold_center else target_y
+
+        if not hold_center:
+            if dz_x0 <= target_x <= dz_x1 and dz_y0 <= target_y <= dz_y1:
+                desired_cx = self._cx_px
+                desired_cy = self._cy_px
+
+        alpha_center = smooth_alpha(follow_speed, ctx.dt)
+        alpha_zoom = smooth_alpha(zoom_speed, ctx.dt)
+
+        self._cx_px = lerp(self._cx_px, desired_cx, alpha_center)
+        self._cy_px = lerp(self._cy_px, desired_cy, alpha_center)
+        self._cw_px = lerp(self._cw_px, desired_cw, alpha_zoom)
+        self._ch_px = lerp(self._ch_px, desired_ch, alpha_zoom)
+
+        min_size = 64.0
+        self._cw_px = clamp(self._cw_px, min_size, float(width))
+        self._ch_px = clamp(self._ch_px, min_size, float(height))
+
+        x0 = int(round(self._cx_px - self._cw_px * 0.5))
+        y0 = int(round(self._cy_px - self._ch_px * 0.5))
+        x0 = int(clamp(x0, 0, width - int(self._cw_px)))
+        y0 = int(clamp(y0, 0, height - int(self._ch_px)))
+
+        cw = int(clamp(self._cw_px, 1, width))
+        ch = int(clamp(self._ch_px, 1, height))
+
+        crop = frame[y0 : y0 + ch, x0 : x0 + cw]
+        if crop.size == 0:
+            return packet
+
+        resized = cv2.resize(crop, (width, height), interpolation=cv2.INTER_LINEAR)
+        packet.frame_bgr = resized
+
+        if packet.transform is not None:
+            packet.transform.crop_rect_px = (x0, y0, cw, ch)
+
+        state.notes["autoframe_target_norm"] = (target_x / width, target_y / height)
+        state.notes["autoframe_deadzone_norm"] = (
+            clamp01(dz_x0 / width),
+            clamp01(dz_y0 / height),
+            clamp01(dz_w / width),
+            clamp01(dz_h / height),
+        )
+        state.notes["autoframe_crop_norm"] = (
+            clamp01(x0 / width),
+            clamp01(y0 / height),
+            clamp01(cw / width),
+            clamp01(ch / height),
+        )
+
+        return packet
+
+    def _select_target_info(
+        self,
+        state: PipelineState,
+        ctx: FrameContext,
+        controls,
+    ) -> Tuple[Optional[Tuple[float, float]], bool, bool]:
+        tracked: Optional[TrackedFaceState] = state.tracked
+        now_ms = ctx.now_ms
+
+        prefer_nose = getattr(controls, "autoframe_target", "center") == "nose"
+        if prefer_nose:
+            nose = nose_from_state(state)
+            if nose is not None:
+                self._last_face_ms = now_ms
+                return nose, True, False
+
+        if tracked and tracked.valid:
+            self._last_face_ms = now_ms
+            return tracked.center_norm, True, False
+
+        detections = state.detections
+        if detections and detections.faces:
+            face = largest_face(detections.faces)
+            if face:
+                self._last_face_ms = now_ms
+                return center_from_bbox(face.bbox_norm), True, False
+
+        if self._last_face_ms is not None and ctx_recent(self._last_face_ms, now_ms, 400):
+            return None, False, True
+
+        return (0.5, 0.5), False, False
+
+
+def largest_face(faces: list[FaceDetection]) -> Optional[FaceDetection]:
+    if not faces:
+        return None
+    best = faces[0]
+    best_area = -1.0
+    for face in faces:
+        _, _, w, h = face.bbox_norm
+        area = w * h
+        if area > best_area:
+            best_area = area
+            best = face
+    return best
+
+
+def center_from_bbox(bbox_norm: Tuple[float, float, float, float]) -> Tuple[float, float]:
+    x, y, w, h = bbox_norm
+    return (x + w * 0.5, y + h * 0.5)
+
+
+def nose_from_state(state: PipelineState) -> Optional[Tuple[float, float]]:
+    detections = state.detections
+    if not detections or not detections.faces:
+        return None
+
+    face_index = None
+    if state.tracked and state.tracked.valid:
+        if 0 <= state.tracked.face_index < len(detections.faces):
+            face_index = state.tracked.face_index
+
+    if face_index is None:
+        face = largest_face(detections.faces)
+    else:
+        face = detections.faces[face_index]
+
+    if not face.landmarks_2d:
+        return None
+
+    nose_idx = 1
+    if nose_idx < len(face.landmarks_2d):
+        return face.landmarks_2d[nose_idx]
+    return None
+
+
+def smooth_alpha(k: float, dt: float) -> float:
+    if dt <= 0:
+        return 0.0
+    return 1.0 - math.exp(-k * dt)
+
+
+def lerp(a: float, b: float, t: float) -> float:
+    return a + (b - a) * t
+
+
+def clamp(value: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, value))
+
+
+def clamp01(value: float) -> float:
+    return clamp(value, 0.0, 1.0)
+
+
+def ctx_recent(last_ms: int, now_ms: int, grace_ms: int) -> bool:
+    return 0 <= (now_ms - last_ms) <= grace_ms

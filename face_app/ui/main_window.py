@@ -1,0 +1,181 @@
+"""Main window for Face App."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QWidget
+
+from ..core.capture import CaptureService
+from ..core.frame_pipeline import ControlsState, FramePipeline
+from ..core.threading import DetectorWorker
+from ..core.timing import RollingFPS, clamp_dt, monotonic_time, resource_path
+from ..detection.mp_face_landmarker import MPFaceLandmarker
+from .widgets import ControlsWidget, PreviewWidget
+
+
+class MainWindow(QMainWindow):
+    """Primary application window."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("Face App")
+
+        self._capture = CaptureService()
+        self._landmarker: MPFaceLandmarker | None = None
+        self._detector: DetectorWorker | None = None
+        self._detection_error = ""
+
+        self._preview = PreviewWidget(self)
+        self._controls = ControlsWidget(
+            self,
+            on_start_camera=self.start_camera_from_controls,
+            on_stop_camera=self.stop_camera,
+            on_restart_camera=self.restart_camera_from_controls,
+        )
+
+        central = QWidget(self)
+        layout = QHBoxLayout(central)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.addWidget(self._preview, stretch=3)
+        layout.addWidget(self._controls, stretch=1)
+        self.setCentralWidget(central)
+
+        self._pipeline = FramePipeline(self._controls.get_controls_snapshot, self._capture, None)
+        self._ui_fps = RollingFPS()
+        self._last_time = monotonic_time()
+        self._last_capture_running = False
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(int(1000 / 60))
+        self._timer.timeout.connect(self._on_tick)
+        self._timer.start()
+
+        self.start_camera_from_controls(self._controls.get_controls_snapshot())
+
+    def start_camera_from_controls(self, controls: ControlsState) -> None:
+        ok = self._capture.start(
+            controls.input_device_index,
+            controls.input_width,
+            controls.input_height,
+            controls.input_fps,
+        )
+        if ok:
+            self._controls.set_camera_status(
+                f"Camera running (device {controls.input_device_index})"
+            )
+            self._last_capture_running = True
+            self._start_detector_from_controls(controls)
+        else:
+            error = self._capture.last_error() or "Unable to start camera."
+            self._controls.set_camera_status(f"Error: {error}")
+            self._last_capture_running = False
+            self.stop_detector()
+
+    def stop_camera(self) -> None:
+        self.stop_detector()
+        self._capture.stop()
+        self._controls.set_camera_status("Camera stopped.")
+        self._last_capture_running = False
+
+    def restart_camera_from_controls(self, controls: ControlsState) -> None:
+        self.stop_camera()
+        self.start_camera_from_controls(controls)
+
+    def _start_detector_from_controls(self, controls: ControlsState) -> None:
+        if self._landmarker is None:
+            try:
+                model_path = resource_path("assets/models/face_landmarker.task")
+                self._landmarker = MPFaceLandmarker(model_path=model_path, max_num_faces=4)
+                self._detection_error = ""
+            except RuntimeError as exc:
+                self._detection_error = str(exc)
+                self._controls.set_detection_status(f"Detection disabled: {self._detection_error}")
+                self._pipeline.set_detector(None)
+                return
+
+        if self._detector is None:
+            self._detector = DetectorWorker(
+                self._capture,
+                self._landmarker,
+                self._controls.get_controls_snapshot,
+            )
+
+        self._detector.start()
+        self._pipeline.set_detector(self._detector)
+        self._controls.set_detection_status("Detection running.")
+
+    def stop_detector(self) -> None:
+        if self._detector is not None:
+            self._detector.stop()
+        self._pipeline.set_detector(None)
+
+    def _on_tick(self) -> None:
+        now = monotonic_time()
+        dt = clamp_dt(now - self._last_time)
+        self._last_time = now
+
+        frame = self._pipeline.tick(dt)
+        fps = self._ui_fps.update(dt)
+
+        snapshot = self._controls.get_controls_snapshot()
+        overlay_lines = ["Preview (Stage 3)"]
+        if snapshot.debug_show_fps:
+            overlay_lines.append(f"UI FPS/Tick: {fps:0.1f}")
+        if self._detection_error and snapshot.debug_show_overlay:
+            overlay_lines.append(f"Detection disabled: {self._detection_error}")
+        if not snapshot.debug_show_overlay:
+            overlay_lines = []
+
+        self._preview.set_frame(frame, overlay_lines)
+        self._controls.set_ui_fps(fps)
+
+        self._sync_capture_status()
+        self._sync_detection_status()
+
+    def _sync_capture_status(self) -> None:
+        running = self._capture.is_running()
+        if running == self._last_capture_running:
+            return
+
+        if running:
+            self._controls.set_camera_status("Camera running.")
+        else:
+            error = self._capture.last_error()
+            if error:
+                self._controls.set_camera_status(f"Error: {error}")
+            else:
+                self._controls.set_camera_status("Camera stopped.")
+
+        self._last_capture_running = running
+
+    def _sync_detection_status(self) -> None:
+        snapshot = self._controls.get_controls_snapshot()
+        if self._detector is None:
+            if self._detection_error:
+                self._controls.set_detection_status(f"Detection disabled: {self._detection_error}")
+            else:
+                self._controls.set_detection_status("Detection unavailable.")
+            return
+
+        status = self._detector.get_status()
+        error = status.get("last_error")
+        fps = status.get("detect_fps", 0.0)
+
+        if not snapshot.detection_enable:
+            self._controls.set_detection_status("Detection disabled (toggle to enable).")
+        elif not self._detector.is_running():
+            if error:
+                self._controls.set_detection_status(f"Detection stopped: {error}")
+            else:
+                self._controls.set_detection_status("Detection stopped.")
+        elif error:
+            self._controls.set_detection_status(f"Detection error: {error}")
+        else:
+            self._controls.set_detection_status(f"Detection running ({fps:0.1f} FPS)")
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.stop_detector()
+        if self._landmarker is not None:
+            self._landmarker.close()
+        self._capture.stop()
+        super().closeEvent(event)

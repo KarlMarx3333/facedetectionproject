@@ -1,0 +1,1 @@
+"""Detection stubs and types."""
