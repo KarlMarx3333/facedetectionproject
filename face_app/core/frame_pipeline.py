@@ -36,8 +36,9 @@ class ControlsState:
 
     autoframe_enable: bool = False
     autoframe_zoom: float = 1.15
-    autoframe_follow_speed: float = 8.0
-    autoframe_zoom_speed: float = 6.0
+    # Normalized follow/zoom smoothing in [0.1..1.0] (0.1 slow, 1.0 snap).
+    autoframe_follow_speed: float = 0.25
+    autoframe_zoom_speed: float = 0.20
     autoframe_deadzone: float = 0.10
     autoframe_offset_x: float = 0.0
     autoframe_offset_y: float = -0.05

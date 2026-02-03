@@ -63,8 +63,10 @@ class AutoframeEffect(Effect):
         desired_cw = width / zoom
         desired_ch = height / zoom
 
-        follow_speed = float(getattr(controls, "autoframe_follow_speed", 8.0))
-        zoom_speed = float(getattr(controls, "autoframe_zoom_speed", 6.0))
+        follow_speed_raw = float(getattr(controls, "autoframe_follow_speed", 0.25))
+        zoom_speed_raw = float(getattr(controls, "autoframe_zoom_speed", 0.20))
+        follow_speed = coerce_speed_value(follow_speed_raw)
+        zoom_speed = coerce_speed_value(zoom_speed_raw)
         deadzone = clamp(float(getattr(controls, "autoframe_deadzone", 0.1)), 0.0, 0.5)
 
         if not self._have_state:
@@ -89,8 +91,8 @@ class AutoframeEffect(Effect):
                 desired_cx = self._cx_px
                 desired_cy = self._cy_px
 
-        alpha_center = smooth_alpha(follow_speed, ctx.dt)
-        alpha_zoom = smooth_alpha(zoom_speed, ctx.dt)
+        alpha_center = smooth_alpha_from_speed(follow_speed, ctx.dt)
+        alpha_zoom = smooth_alpha_from_speed(zoom_speed, ctx.dt)
 
         self._cx_px = lerp(self._cx_px, desired_cx, alpha_center)
         self._cy_px = lerp(self._cy_px, desired_cy, alpha_center)
@@ -215,6 +217,35 @@ def smooth_alpha(k: float, dt: float) -> float:
     if dt <= 0:
         return 0.0
     return 1.0 - math.exp(-k * dt)
+
+
+def smooth_alpha_from_speed(speed: float, dt: float, fps_ref: float = 60.0) -> float:
+    """
+    Convert a normalized smoothing speed in [0..1] into a dt-based alpha.
+
+    Interpretation: `speed` is the per-frame smoothing amount at fps_ref.
+    """
+    if dt <= 0.0:
+        return 0.0
+    s = clamp(speed, 0.0, 1.0)
+    if s >= 1.0:
+        return 1.0
+    if s <= 0.0:
+        return 0.0
+    return 1.0 - (1.0 - s) ** (dt * fps_ref)
+
+
+def coerce_speed_value(value: float, fps_ref: float = 60.0) -> float:
+    """
+    Backward-compat:
+    - New format: value in [0..1] is a normalized speed.
+    - Old format: value > 1 treated as exponential smoothing k.
+    """
+    v = float(value)
+    if v <= 1.0:
+        return clamp(v, 0.0, 1.0)
+    k = v
+    return clamp(1.0 - math.exp(-k * (1.0 / fps_ref)), 0.0, 1.0)
 
 
 def lerp(a: float, b: float, t: float) -> float:
