@@ -60,11 +60,8 @@ def blur_region(frame_bgr: np.ndarray, rect: Tuple[int, int, int, int], sigma: f
     x, y, w, h = rect
     if w <= 1 or h <= 1:
         return
-
-    k = int(max(1, round(sigma * 3))) * 2 + 1
     roi = frame_bgr[y : y + h, x : x + w]
-    blurred = cv2.GaussianBlur(roi, (k, k), sigmaX=sigma, sigmaY=sigma)
-    roi[:] = blurred
+    roi[:] = gaussian_blur_fast(roi, sigma)
 
 
 def solid_region(frame_bgr: np.ndarray, rect: Tuple[int, int, int, int], color_bgr: Tuple[int, int, int]) -> None:
@@ -99,6 +96,35 @@ def apply_masked_effect(roi: np.ndarray, effected: np.ndarray, mask_u8: np.ndarr
     else:
         alpha = mask_u8.astype(np.float32) / 255.0
     return (roi * (1.0 - alpha) + effected * alpha).astype(np.uint8)
+
+
+def gaussian_blur_fast(img: np.ndarray, sigma: float) -> np.ndarray:
+    if cv2 is None or sigma <= 0:
+        return img
+
+    sigma = min(float(sigma), 60.0)
+    h, w = img.shape[:2]
+
+    ds = 1
+    if sigma > 40:
+        ds = 8
+    elif sigma > 20:
+        ds = 4
+    elif sigma > 10:
+        ds = 2
+
+    min_dim = min(h, w)
+    max_ds_by_size = max(1, min_dim // 24)
+    ds = min(ds, max_ds_by_size)
+
+    if ds <= 1:
+        return cv2.GaussianBlur(img, (0, 0), sigmaX=sigma, sigmaY=sigma)
+
+    small_w = max(1, w // ds)
+    small_h = max(1, h // ds)
+    small = cv2.resize(img, (small_w, small_h), interpolation=cv2.INTER_AREA)
+    small_blur = cv2.GaussianBlur(small, (0, 0), sigmaX=sigma / ds, sigmaY=sigma / ds)
+    return cv2.resize(small_blur, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
 def rect_norm_to_px(

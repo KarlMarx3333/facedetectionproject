@@ -13,6 +13,7 @@ from .utils import (
     blur_region,
     clamp_rect,
     create_oval_mask,
+    gaussian_blur_fast,
     pixelate_region,
     rect_from_landmarks_norm,
     rect_norm_to_px,
@@ -126,11 +127,13 @@ class CensorEyesEffect(Effect):
             effected = np.zeros_like(roi)
         else:
             sigma = max(0.0, min(40.0, strength))
-            k = int(max(1, round(sigma * 3))) * 2 + 1
-            effected = cv2.GaussianBlur(roi, (k, k), sigmaX=sigma, sigmaY=sigma)
+            effected = gaussian_blur_fast(roi, sigma)
 
-        blended = apply_masked_effect(roi, effected, mask)
-        roi[:] = blended
+        if mask.dtype == np.uint8:
+            cv2.copyTo(effected, mask, roi)
+        else:
+            blended = apply_masked_effect(roi, effected, mask)
+            roi[:] = blended
 
     def _select_rects_norm(
         self,
