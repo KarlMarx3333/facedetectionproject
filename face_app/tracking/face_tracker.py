@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Iterable, Optional, Tuple
 
@@ -10,6 +11,7 @@ from ..detection.types import DetectionFrame, FaceDetection
 from .smoothing import (
     clamp,
     clamp01,
+    exp_smooth_vec2,
     smooth_with_speed_limit_scalar,
     smooth_with_speed_limit_vec2,
 )
@@ -55,6 +57,12 @@ class FaceTracker:
         self._max_speed_size = max_speed_size
         self._region_pad = region_pad
         self._max_detection_age_ms = max_detection_age_ms
+        self._tracking_deadzone = 0.015
+        self._tracking_match_radius = 0.12
+        self._tracking_switch_frames = 4
+        self._tracking_switch_margin = 0.04
+        self._tracking_outlier_center_jump = 0.25
+        self._tracking_outlier_area_ratio = 2.5
 
         self._have_state = False
         self._last_seen_ms = 0
@@ -65,6 +73,9 @@ class FaceTracker:
         self._left_eye_rect: Rect = (0.0, 0.0, 0.0, 0.0)
         self._right_eye_rect: Rect = (0.0, 0.0, 0.0, 0.0)
         self._mouth_rect: Rect = (0.0, 0.0, 0.0, 0.0)
+        self._selection_anchor: Vec2 = (0.5, 0.5)
+        self._pending_anchor: Optional[Vec2] = None
+        self._pending_count = 0
 
     def reset(self) -> None:
         self._have_state = False
@@ -76,6 +87,9 @@ class FaceTracker:
         self._left_eye_rect = (0.0, 0.0, 0.0, 0.0)
         self._right_eye_rect = (0.0, 0.0, 0.0, 0.0)
         self._mouth_rect = (0.0, 0.0, 0.0, 0.0)
+        self._selection_anchor = (0.5, 0.5)
+        self._pending_anchor = None
+        self._pending_count = 0
 
     def update(
         self,
@@ -90,6 +104,16 @@ class FaceTracker:
         max_speed_center = float(getattr(controls, "tracking_max_speed", self._max_speed_center))
         max_speed_size = float(getattr(controls, "tracking_max_speed", self._max_speed_size))
         region_pad = float(getattr(controls, "tracking_region_pad", self._region_pad))
+        deadzone = float(getattr(controls, "tracking_deadzone", self._tracking_deadzone))
+        match_radius = float(getattr(controls, "tracking_match_radius", self._tracking_match_radius))
+        switch_frames = int(getattr(controls, "tracking_switch_frames", self._tracking_switch_frames))
+        switch_margin = float(getattr(controls, "tracking_switch_margin", self._tracking_switch_margin))
+        outlier_jump = float(
+            getattr(controls, "tracking_outlier_center_jump", self._tracking_outlier_center_jump)
+        )
+        outlier_area_ratio = float(
+            getattr(controls, "tracking_outlier_area_ratio", self._tracking_outlier_area_ratio)
+        )
 
         if detection_frame is None or not detection_frame.faces:
             return self._handle_missing(now_ms, grace_ms)
@@ -98,7 +122,12 @@ class FaceTracker:
         if age_ms > self._max_detection_age_ms:
             return self._handle_missing(now_ms, grace_ms)
 
-        face_index, face = self._select_face(detection_frame.faces)
+        face_index, face, switched = self._select_face(
+            detection_frame.faces,
+            match_radius,
+            switch_frames,
+            switch_margin,
+        )
         target_bbox = clamp_rect01(face.bbox_norm)
         if target_bbox[2] <= 0 or target_bbox[3] <= 0:
             target_bbox = rect_from_landmarks(face.landmarks_2d, range(len(face.landmarks_2d)), 0.0)
@@ -107,6 +136,26 @@ class FaceTracker:
         left_eye = rect_from_landmarks(face.landmarks_2d, LEFT_EYE_IDX, region_pad)
         right_eye = rect_from_landmarks(face.landmarks_2d, RIGHT_EYE_IDX, region_pad)
         mouth = rect_from_landmarks(face.landmarks_2d, MOUTH_IDX, region_pad)
+
+        confidence = float(getattr(face, "confidence", 1.0))
+
+        if self._have_state:
+            center_jump = distance(self._center_norm, target_center)
+            current_area = max(1e-6, self._bbox_norm[2] * self._bbox_norm[3])
+            target_area = max(1e-6, target_bbox[2] * target_bbox[3])
+            area_ratio = target_area / current_area
+
+            # Outlier rejection: ignore single-frame spikes unless confidence is very high.
+            if confidence < 0.95 and (
+                center_jump > outlier_jump
+                or area_ratio > outlier_area_ratio
+                or area_ratio < 1.0 / outlier_area_ratio
+            ):
+                return self._handle_missing(now_ms, grace_ms)
+
+            # Tracking deadzone for center only to reduce micro-jitter.
+            if deadzone > 0.0 and center_jump < deadzone:
+                target_center = self._center_norm
 
         if not self._have_state:
             self._center_norm = target_center
@@ -150,6 +199,12 @@ class FaceTracker:
                 max_speed_size,
                 dt,
             )
+
+        if not self._have_state or switched:
+            # Snap anchor on acquisition or switch to prevent rapid flip-flop.
+            self._selection_anchor = target_center
+        else:
+            self._selection_anchor = exp_smooth_vec2(self._selection_anchor, target_center, 8.0, dt)
 
         self._have_state = True
         self._last_seen_ms = now_ms
@@ -199,31 +254,87 @@ class FaceTracker:
             mouth_rect_norm=(0.0, 0.0, 0.0, 0.0),
         )
 
-    def _select_face(self, faces: Iterable[FaceDetection]) -> tuple[int, FaceDetection]:
+    def _select_face(
+        self,
+        faces: Iterable[FaceDetection],
+        match_radius: float,
+        switch_frames: int,
+        switch_margin: float,
+    ) -> tuple[int, FaceDetection, bool]:
         faces_list = list(faces)
         if not faces_list:
             raise ValueError("No faces to select.")
 
-        if not self._have_state:
-            best_index = 0
-            best_area = -1.0
-            for idx, face in enumerate(faces_list):
-                _, _, w, h = face.bbox_norm
-                area = w * h
-                if area > best_area:
-                    best_area = area
-                    best_index = idx
-            return best_index, faces_list[best_index]
+        anchor = self._selection_anchor if self._have_state else (0.5, 0.5)
+        screen_center = (0.5, 0.5)
 
-        best_index = 0
-        best_dist = float("inf")
-        for idx, face in enumerate(faces_list):
-            center = center_from_rect(face.bbox_norm)
-            dist = (center[0] - self._center_norm[0]) ** 2 + (center[1] - self._center_norm[1]) ** 2
-            if dist < best_dist:
-                best_dist = dist
-                best_index = idx
-        return best_index, faces_list[best_index]
+        centers: list[Vec2] = []
+        for face in faces_list:
+            rect = clamp_rect01(face.bbox_norm)
+            centers.append(center_from_rect(rect))
+
+        def key_for(idx: int) -> tuple[float, float, float]:
+            dist_anchor = distance(centers[idx], anchor)
+            confidence = float(getattr(faces_list[idx], "confidence", 1.0))
+            dist_center = distance(centers[idx], screen_center)
+            return (dist_anchor, -confidence, dist_center)
+
+        best_index = min(range(len(faces_list)), key=key_for)
+
+        if not self._have_state:
+            self._pending_anchor = None
+            self._pending_count = 0
+            return best_index, faces_list[best_index], True
+
+        current_index = None
+        current_dist = None
+        for idx, center in enumerate(centers):
+            dist = distance(center, anchor)
+            if dist <= match_radius and (current_dist is None or dist < current_dist):
+                current_index = idx
+                current_dist = dist
+
+        if current_index is None:
+            self._pending_anchor = None
+            self._pending_count = 0
+            return best_index, faces_list[best_index], True
+
+        current_center = centers[current_index]
+        best_center = centers[best_index]
+        if distance(best_center, current_center) <= match_radius:
+            self._pending_anchor = None
+            self._pending_count = 0
+            return current_index, faces_list[current_index], False
+
+        current_conf = float(getattr(faces_list[current_index], "confidence", 1.0))
+        best_conf = float(getattr(faces_list[best_index], "confidence", 1.0))
+        current_dist = current_dist if current_dist is not None else distance(current_center, anchor)
+        best_dist = distance(best_center, anchor)
+        improvement = current_dist - best_dist
+        confidence_gain = best_conf - current_conf
+
+        # Face-switch hysteresis: require sustained improvement before switching.
+        should_switch = improvement >= switch_margin or confidence_gain >= 0.15
+        if should_switch:
+            if self._pending_anchor is not None and distance(self._pending_anchor, best_center) <= match_radius:
+                self._pending_count += 1
+            else:
+                self._pending_anchor = best_center
+                self._pending_count = 1
+
+            if self._pending_count >= max(1, switch_frames):
+                self._pending_anchor = None
+                self._pending_count = 0
+                return best_index, faces_list[best_index], True
+        else:
+            self._pending_anchor = None
+            self._pending_count = 0
+
+        return current_index, faces_list[current_index], False
+
+
+def distance(a: Vec2, b: Vec2) -> float:
+    return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
 def center_from_rect(rect: Rect) -> Vec2:

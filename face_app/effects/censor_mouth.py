@@ -13,6 +13,7 @@ from .utils import (
     blur_region,
     clamp_rect,
     create_oval_mask,
+    expand_rect_norm_by_padding_frac,
     gaussian_blur_fast,
     pixelate_region,
     rect_from_landmarks_norm,
@@ -107,8 +108,10 @@ class CensorMouthEffect(Effect):
 
     def _select_rect_norm(self, state: PipelineState, controls) -> Optional[Tuple[float, float, float, float]]:
         tracked: Optional[TrackedFaceState] = state.tracked
+        pad = float(getattr(controls, "censor_padding", 0.12))
         if tracked and tracked.valid:
-            return tracked.mouth_rect_norm
+            # Apply padding post-selection so it affects tracking + detections uniformly.
+            return expand_rect_norm_by_padding_frac(tracked.mouth_rect_norm, pad)
 
         detections = state.detections
         if not detections or not detections.faces:
@@ -118,8 +121,11 @@ class CensorMouthEffect(Effect):
         if face is None:
             return None
 
-        pad = float(getattr(controls, "censor_padding", 0.12))
-        return rect_from_landmarks_norm(face.landmarks_2d, MOUTH_IDX, pad)
+        base = rect_from_landmarks_norm(face.landmarks_2d, MOUTH_IDX, 0.0)
+        # Apply padding after selecting base rect to avoid double-padding.
+        if base is None:
+            return None
+        return expand_rect_norm_by_padding_frac(base, pad)
 
 
 def map_norm_rect_to_output_px(

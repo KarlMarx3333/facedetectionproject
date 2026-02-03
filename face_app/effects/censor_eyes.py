@@ -13,6 +13,7 @@ from .utils import (
     blur_region,
     clamp_rect,
     create_oval_mask,
+    expand_rect_norm_by_padding_frac,
     gaussian_blur_fast,
     pixelate_region,
     rect_from_landmarks_norm,
@@ -141,8 +142,12 @@ class CensorEyesEffect(Effect):
         controls,
     ) -> tuple[Optional[Tuple[float, float, float, float]], Optional[Tuple[float, float, float, float]]]:
         tracked: Optional[TrackedFaceState] = state.tracked
+        pad = float(getattr(controls, "censor_padding", 0.12))
         if tracked and tracked.valid:
-            return tracked.left_eye_rect_norm, tracked.right_eye_rect_norm
+            # Apply padding post-selection so it affects tracking + detections uniformly.
+            left = expand_rect_norm_by_padding_frac(tracked.left_eye_rect_norm, pad)
+            right = expand_rect_norm_by_padding_frac(tracked.right_eye_rect_norm, pad)
+            return left, right
 
         detections = state.detections
         if not detections or not detections.faces:
@@ -152,9 +157,11 @@ class CensorEyesEffect(Effect):
         if face is None:
             return None, None
 
-        pad = float(getattr(controls, "censor_padding", 0.12))
-        left = rect_from_landmarks_norm(face.landmarks_2d, LEFT_EYE_IDX, pad)
-        right = rect_from_landmarks_norm(face.landmarks_2d, RIGHT_EYE_IDX, pad)
+        base_left = rect_from_landmarks_norm(face.landmarks_2d, LEFT_EYE_IDX, 0.0)
+        base_right = rect_from_landmarks_norm(face.landmarks_2d, RIGHT_EYE_IDX, 0.0)
+        # Apply padding after selecting base rects to avoid double-padding.
+        left = expand_rect_norm_by_padding_frac(base_left, pad) if base_left else None
+        right = expand_rect_norm_by_padding_frac(base_right, pad) if base_right else None
         return left, right
 
 

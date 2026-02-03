@@ -14,7 +14,14 @@ from .types import DetectionFrame, FaceDetection
 class MPFaceLandmarker:
     """Thin wrapper around MediaPipe Tasks Face Landmarker (LIVE_STREAM)."""
 
-    def __init__(self, model_path: str, max_num_faces: int = 4) -> None:
+    def __init__(
+        self,
+        model_path: str,
+        max_num_faces: int = 4,
+        min_face_detection_confidence: float = 0.6,
+        min_face_presence_confidence: float = 0.6,
+        min_tracking_confidence: float = 0.6,
+    ) -> None:
         self._lock = threading.Lock()
         self._latest: Optional[DetectionFrame] = None
         self._last_submit_ts = 0
@@ -33,13 +40,34 @@ class MPFaceLandmarker:
         self._mp = mp
         self._vision = vision
 
+        min_face_detection_confidence = float(min(1.0, max(0.0, min_face_detection_confidence)))
+        min_face_presence_confidence = float(min(1.0, max(0.0, min_face_presence_confidence)))
+        min_tracking_confidence = float(min(1.0, max(0.0, min_tracking_confidence)))
+
         base_options = mp_tasks.BaseOptions(model_asset_path=model_path)
-        options = vision.FaceLandmarkerOptions(
-            base_options=base_options,
-            running_mode=vision.RunningMode.LIVE_STREAM,
-            num_faces=max_num_faces,
-            result_callback=self._on_result,
-        )
+        options_kwargs = {
+            "base_options": base_options,
+            "running_mode": vision.RunningMode.LIVE_STREAM,
+            "num_faces": max_num_faces,
+            "result_callback": self._on_result,
+        }
+        # Some MediaPipe versions may not expose all confidence knobs.
+        try:
+            options = vision.FaceLandmarkerOptions(
+                **options_kwargs,
+                min_face_detection_confidence=min_face_detection_confidence,
+                min_face_presence_confidence=min_face_presence_confidence,
+                min_tracking_confidence=min_tracking_confidence,
+            )
+        except TypeError:
+            try:
+                options = vision.FaceLandmarkerOptions(
+                    **options_kwargs,
+                    min_face_detection_confidence=min_face_detection_confidence,
+                    min_tracking_confidence=min_tracking_confidence,
+                )
+            except TypeError:
+                options = vision.FaceLandmarkerOptions(**options_kwargs)
         self._landmarker = vision.FaceLandmarker.create_from_options(options)
 
     def submit(self, frame_rgb: np.ndarray, timestamp_ms: int) -> None:

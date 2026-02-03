@@ -24,6 +24,7 @@ class MainWindow(QMainWindow):
         self._landmarker: MPFaceLandmarker | None = None
         self._detector: DetectorWorker | None = None
         self._detection_error = ""
+        self._last_detection_config: tuple[float, float, float] | None = None
 
         self._preview = PreviewWidget(self)
         self._controls = ControlsWidget(
@@ -111,15 +112,30 @@ class MainWindow(QMainWindow):
             self._pipeline.set_detector(None)
             return
 
-        if self._landmarker is None:
+        detection_config = self._get_detection_config(controls)
+        if self._landmarker is None or detection_config != self._last_detection_config:
+            if self._detector is not None:
+                self._detector.stop()
+                self._detector = None
+            if self._landmarker is not None:
+                self._landmarker.close()
+                self._landmarker = None
             try:
                 model_path = resource_path("assets/models/face_landmarker.task")
-                self._landmarker = MPFaceLandmarker(model_path=model_path, max_num_faces=4)
+                self._landmarker = MPFaceLandmarker(
+                    model_path=model_path,
+                    max_num_faces=4,
+                    min_face_detection_confidence=detection_config[0],
+                    min_face_presence_confidence=detection_config[1],
+                    min_tracking_confidence=detection_config[2],
+                )
                 self._detection_error = ""
+                self._last_detection_config = detection_config
             except RuntimeError as exc:
                 self._detection_error = str(exc)
                 self._controls.set_detection_status(f"Detection disabled: {self._detection_error}")
                 self._pipeline.set_detector(None)
+                self._landmarker = None
                 return
 
         if self._detector is None:
@@ -202,3 +218,10 @@ class MainWindow(QMainWindow):
             self._landmarker.close()
         self._capture.stop()
         super().closeEvent(event)
+
+    def _get_detection_config(self, controls: ControlsState) -> tuple[float, float, float]:
+        return (
+            float(getattr(controls, "detection_min_face_detection_confidence", 0.6)),
+            float(getattr(controls, "detection_min_face_presence_confidence", 0.6)),
+            float(getattr(controls, "detection_min_tracking_confidence", 0.6)),
+        )

@@ -53,12 +53,21 @@ class ControlsState:
     detection_enable: bool = True
     detection_fps: int = 20
     detection_downscale: float = 1.0
+    detection_min_face_detection_confidence: float = 0.6
+    detection_min_face_presence_confidence: float = 0.6
+    detection_min_tracking_confidence: float = 0.6
 
     tracking_enable: bool = True
     tracking_grace_ms: int = 400
     tracking_smooth_k: float = 12.0
     tracking_max_speed: float = 2.0
     tracking_region_pad: float = 0.08
+    tracking_deadzone: float = 0.015
+    tracking_match_radius: float = 0.12
+    tracking_switch_frames: int = 4
+    tracking_switch_margin: float = 0.04
+    tracking_outlier_center_jump: float = 0.25
+    tracking_outlier_area_ratio: float = 2.5
 
     debug_show_fps: bool = True
     debug_show_overlay: bool = True

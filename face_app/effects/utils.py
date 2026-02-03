@@ -177,5 +177,33 @@ def rect_from_landmarks_norm(
     return (x, y, w, h)
 
 
+def expand_rect_norm_by_padding_frac(
+    rect_norm: Tuple[float, float, float, float],
+    pad_frac: float,
+) -> Tuple[float, float, float, float]:
+    """
+    Expand rect in normalized coordinates by a fraction of its own size.
+    pad_frac matches the UI 'censor_padding' semantics.
+    """
+    x, y, w, h = rect_norm
+    if pad_frac <= 0.0 or w <= 0.0 or h <= 0.0:
+        return rect_norm
+
+    pad_x = w * pad_frac
+    pad_y = h * pad_frac
+
+    x = clamp01(x - pad_x)
+    y = clamp01(y - pad_y)
+    w = clamp01(w + pad_x * 2.0)
+    h = clamp01(h + pad_y * 2.0)
+
+    if x + w > 1.0:
+        w = max(0.0, 1.0 - x)
+    if y + h > 1.0:
+        h = max(0.0, 1.0 - y)
+
+    return (x, y, w, h)
+
+
 def clamp01(value: float) -> float:
     return max(0.0, min(1.0, value))

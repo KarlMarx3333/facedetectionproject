@@ -205,6 +205,33 @@ class ControlsWidget(QWidget):
         downscale.setCurrentText("1.0x")
         downscale.currentTextChanged.connect(self._apply_downscale)
 
+        min_detect = QDoubleSpinBox()
+        min_detect.setRange(0.0, 1.0)
+        min_detect.setSingleStep(0.05)
+        min_detect.setDecimals(2)
+        min_detect.setValue(self._state.detection_min_face_detection_confidence)
+        min_detect.valueChanged.connect(
+            lambda value: self._set_attr("detection_min_face_detection_confidence", float(value))
+        )
+
+        min_presence = QDoubleSpinBox()
+        min_presence.setRange(0.0, 1.0)
+        min_presence.setSingleStep(0.05)
+        min_presence.setDecimals(2)
+        min_presence.setValue(self._state.detection_min_face_presence_confidence)
+        min_presence.valueChanged.connect(
+            lambda value: self._set_attr("detection_min_face_presence_confidence", float(value))
+        )
+
+        min_tracking = QDoubleSpinBox()
+        min_tracking.setRange(0.0, 1.0)
+        min_tracking.setSingleStep(0.05)
+        min_tracking.setDecimals(2)
+        min_tracking.setValue(self._state.detection_min_tracking_confidence)
+        min_tracking.valueChanged.connect(
+            lambda value: self._set_attr("detection_min_tracking_confidence", float(value))
+        )
+
         freeze = QCheckBox("Freeze Detection")
         freeze.setChecked(self._state.debug_freeze_detection)
         freeze.toggled.connect(lambda value: self._set_attr("debug_freeze_detection", bool(value)))
@@ -215,6 +242,9 @@ class ControlsWidget(QWidget):
         layout.addRow("", enable)
         layout.addRow("FPS", fps)
         layout.addRow("Downscale", downscale)
+        layout.addRow("Min Detect", min_detect)
+        layout.addRow("Min Presence", min_presence)
+        layout.addRow("Min Track", min_tracking)
         layout.addRow("", freeze)
         layout.addRow("", restart_button)
         layout.addRow("Status", self._detection_status_label)
@@ -255,11 +285,65 @@ class ControlsWidget(QWidget):
         region_pad.setValue(self._state.tracking_region_pad)
         region_pad.valueChanged.connect(lambda value: self._set_attr("tracking_region_pad", float(value)))
 
+        deadzone = QDoubleSpinBox()
+        deadzone.setRange(0.0, 0.25)
+        deadzone.setSingleStep(0.005)
+        deadzone.setDecimals(3)
+        deadzone.setValue(self._state.tracking_deadzone)
+        deadzone.valueChanged.connect(lambda value: self._set_attr("tracking_deadzone", float(value)))
+
+        match_radius = QDoubleSpinBox()
+        match_radius.setRange(0.05, 0.5)
+        match_radius.setSingleStep(0.01)
+        match_radius.setDecimals(2)
+        match_radius.setValue(self._state.tracking_match_radius)
+        match_radius.valueChanged.connect(
+            lambda value: self._set_attr("tracking_match_radius", float(value))
+        )
+
+        switch_frames = QSpinBox()
+        switch_frames.setRange(1, 12)
+        switch_frames.setValue(self._state.tracking_switch_frames)
+        switch_frames.valueChanged.connect(lambda value: self._set_attr("tracking_switch_frames", int(value)))
+
+        switch_margin = QDoubleSpinBox()
+        switch_margin.setRange(0.0, 0.5)
+        switch_margin.setSingleStep(0.01)
+        switch_margin.setDecimals(2)
+        switch_margin.setValue(self._state.tracking_switch_margin)
+        switch_margin.valueChanged.connect(
+            lambda value: self._set_attr("tracking_switch_margin", float(value))
+        )
+
+        outlier_jump = QDoubleSpinBox()
+        outlier_jump.setRange(0.0, 0.75)
+        outlier_jump.setSingleStep(0.01)
+        outlier_jump.setDecimals(2)
+        outlier_jump.setValue(self._state.tracking_outlier_center_jump)
+        outlier_jump.valueChanged.connect(
+            lambda value: self._set_attr("tracking_outlier_center_jump", float(value))
+        )
+
+        outlier_area = QDoubleSpinBox()
+        outlier_area.setRange(1.1, 10.0)
+        outlier_area.setSingleStep(0.1)
+        outlier_area.setDecimals(1)
+        outlier_area.setValue(self._state.tracking_outlier_area_ratio)
+        outlier_area.valueChanged.connect(
+            lambda value: self._set_attr("tracking_outlier_area_ratio", float(value))
+        )
+
         layout.addRow("", enable)
         layout.addRow("Grace (ms)", grace)
         layout.addRow("Smooth k", smooth_k)
         layout.addRow("Max speed", max_speed)
         layout.addRow("Region pad", region_pad)
+        layout.addRow("Deadzone", deadzone)
+        layout.addRow("Match radius", match_radius)
+        layout.addRow("Switch frames", switch_frames)
+        layout.addRow("Switch margin", switch_margin)
+        layout.addRow("Outlier jump", outlier_jump)
+        layout.addRow("Outlier area", outlier_area)
 
         return group
 
