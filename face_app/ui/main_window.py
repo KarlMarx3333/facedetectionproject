@@ -31,6 +31,8 @@ class MainWindow(QMainWindow):
             on_start_camera=self.start_camera_from_controls,
             on_stop_camera=self.stop_camera,
             on_restart_camera=self.restart_camera_from_controls,
+            on_toggle_detection=self.toggle_detection_from_controls,
+            on_restart_detection=self.restart_detection_from_controls,
         )
 
         central = QWidget(self)
@@ -64,7 +66,10 @@ class MainWindow(QMainWindow):
                 f"Camera running (device {controls.input_device_index})"
             )
             self._last_capture_running = True
-            self._start_detector_from_controls(controls)
+            if controls.detection_enable:
+                self._start_detector_from_controls(controls)
+            else:
+                self._controls.set_detection_status("Detection disabled (toggle to enable).")
         else:
             error = self._capture.last_error() or "Unable to start camera."
             self._controls.set_camera_status(f"Error: {error}")
@@ -81,7 +86,31 @@ class MainWindow(QMainWindow):
         self.stop_camera()
         self.start_camera_from_controls(controls)
 
+    def toggle_detection_from_controls(self, controls: ControlsState) -> None:
+        if not controls.detection_enable:
+            self.stop_detector()
+            self._controls.set_detection_status("Detection disabled (toggle to enable).")
+            return
+        if self._capture.is_running():
+            self._start_detector_from_controls(controls)
+        else:
+            self._controls.set_detection_status("Detection disabled (camera not running).")
+
+    def restart_detection_from_controls(self, controls: ControlsState) -> None:
+        self.stop_detector()
+        if controls.detection_enable and self._capture.is_running():
+            self._start_detector_from_controls(controls)
+        elif not controls.detection_enable:
+            self._controls.set_detection_status("Detection disabled (toggle to enable).")
+        else:
+            self._controls.set_detection_status("Detection disabled (camera not running).")
+
     def _start_detector_from_controls(self, controls: ControlsState) -> None:
+        if not controls.detection_enable:
+            self._controls.set_detection_status("Detection disabled (toggle to enable).")
+            self._pipeline.set_detector(None)
+            return
+
         if self._landmarker is None:
             try:
                 model_path = resource_path("assets/models/face_landmarker.task")
@@ -117,16 +146,7 @@ class MainWindow(QMainWindow):
         frame = self._pipeline.tick(dt)
         fps = self._ui_fps.update(dt)
 
-        snapshot = self._controls.get_controls_snapshot()
-        overlay_lines = ["Preview (Stage 3)"]
-        if snapshot.debug_show_fps:
-            overlay_lines.append(f"UI FPS/Tick: {fps:0.1f}")
-        if self._detection_error and snapshot.debug_show_overlay:
-            overlay_lines.append(f"Detection disabled: {self._detection_error}")
-        if not snapshot.debug_show_overlay:
-            overlay_lines = []
-
-        self._preview.set_frame(frame, overlay_lines)
+        self._preview.set_frame(frame)
         self._controls.set_ui_fps(fps)
 
         self._sync_capture_status()
@@ -150,11 +170,14 @@ class MainWindow(QMainWindow):
 
     def _sync_detection_status(self) -> None:
         snapshot = self._controls.get_controls_snapshot()
+        if self._detection_error:
+            self._controls.set_detection_status(f"Detection disabled: {self._detection_error}")
+            return
+        if not snapshot.detection_enable:
+            self._controls.set_detection_status("Detection disabled (toggle to enable).")
+            return
         if self._detector is None:
-            if self._detection_error:
-                self._controls.set_detection_status(f"Detection disabled: {self._detection_error}")
-            else:
-                self._controls.set_detection_status("Detection unavailable.")
+            self._controls.set_detection_status("Detection unavailable.")
             return
 
         status = self._detector.get_status()

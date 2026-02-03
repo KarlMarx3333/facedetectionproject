@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Callable, Iterable, Optional
+from typing import Callable, Optional
 
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QImage, QPainter, QPen, QPixmap
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -39,7 +39,7 @@ class PreviewWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._label)
 
-    def set_frame(self, frame_bgr: Optional[np.ndarray], overlay_lines: Optional[Iterable[str]] = None) -> None:
+    def set_frame(self, frame_bgr: Optional[np.ndarray]) -> None:
         if frame_bgr is None:
             frame_bgr = np.zeros((360, 640, 3), dtype=np.uint8)
 
@@ -50,29 +50,12 @@ class PreviewWidget(QWidget):
 
         image = QImage(rgb.data, width, height, bytes_per_line, QImage.Format_RGB888).copy()
 
-        if overlay_lines:
-            self._draw_overlay(image, list(overlay_lines))
-
         pixmap = QPixmap.fromImage(image)
         target_size = self._label.size()
         if target_size.width() > 0 and target_size.height() > 0:
             pixmap = pixmap.scaled(target_size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
 
         self._label.setPixmap(pixmap)
-
-    def _draw_overlay(self, image: QImage, lines: list[str]) -> None:
-        painter = QPainter(image)
-        painter.setRenderHint(QPainter.TextAntialiasing, True)
-        painter.setPen(QPen(Qt.white))
-
-        x = 18
-        y = 28
-        for line in lines:
-            painter.drawText(x, y, line)
-            y += 22
-
-        painter.end()
-
 
 class ControlsWidget(QWidget):
     """Control panel with camera inputs and detection settings."""
@@ -83,12 +66,16 @@ class ControlsWidget(QWidget):
         on_start_camera: Optional[Callable[[ControlsState], None]] = None,
         on_stop_camera: Optional[Callable[[], None]] = None,
         on_restart_camera: Optional[Callable[[ControlsState], None]] = None,
+        on_toggle_detection: Optional[Callable[[ControlsState], None]] = None,
+        on_restart_detection: Optional[Callable[[ControlsState], None]] = None,
     ) -> None:
         super().__init__(parent)
         self._state = ControlsState()
         self._on_start_camera = on_start_camera
         self._on_stop_camera = on_stop_camera
         self._on_restart_camera = on_restart_camera
+        self._on_toggle_detection = on_toggle_detection
+        self._on_restart_detection = on_restart_detection
 
         self._ui_fps_label = QLabel("UI FPS: --")
         self._camera_status_label = QLabel("Camera: idle")
@@ -193,7 +180,7 @@ class ControlsWidget(QWidget):
 
         enable = QCheckBox("Enable")
         enable.setChecked(self._state.detection_enable)
-        enable.toggled.connect(lambda value: self._set_attr("detection_enable", bool(value)))
+        enable.toggled.connect(self._handle_detection_toggle)
 
         fps = QSpinBox()
         fps.setRange(5, 60)
@@ -210,10 +197,14 @@ class ControlsWidget(QWidget):
         freeze.setChecked(self._state.debug_freeze_detection)
         freeze.toggled.connect(lambda value: self._set_attr("debug_freeze_detection", bool(value)))
 
+        restart_button = QPushButton("Restart Detection")
+        restart_button.clicked.connect(self._handle_restart_detection)
+
         layout.addRow("", enable)
         layout.addRow("FPS", fps)
         layout.addRow("Downscale", downscale)
         layout.addRow("", freeze)
+        layout.addRow("", restart_button)
         layout.addRow("Status", self._detection_status_label)
 
         return group
@@ -283,6 +274,15 @@ class ControlsWidget(QWidget):
     def _handle_restart(self) -> None:
         if self._on_restart_camera:
             self._on_restart_camera(self.get_controls_snapshot())
+
+    def _handle_detection_toggle(self, value: bool) -> None:
+        self._set_attr("detection_enable", bool(value))
+        if self._on_toggle_detection:
+            self._on_toggle_detection(self.get_controls_snapshot())
+
+    def _handle_restart_detection(self) -> None:
+        if self._on_restart_detection:
+            self._on_restart_detection(self.get_controls_snapshot())
 
     def _build_autoframe_group(self) -> QGroupBox:
         group = QGroupBox("Auto-frame")
