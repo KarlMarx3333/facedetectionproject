@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSpinBox,
     QVBoxLayout,
@@ -77,6 +78,17 @@ class ControlsWidget(QWidget):
         self._on_toggle_detection = on_toggle_detection
         self._on_restart_detection = on_restart_detection
 
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        root_layout.addWidget(scroll)
+
+        content = QWidget(scroll)
+        scroll.setWidget(content)
+
         self._ui_fps_label = QLabel("UI FPS: --")
         self._camera_status_label = QLabel("Camera: idle")
         self._camera_status_label.setWordWrap(True)
@@ -93,7 +105,7 @@ class ControlsWidget(QWidget):
             "0.5x": 0.5,
         }
 
-        layout = QVBoxLayout(self)
+        layout = QVBoxLayout(content)
         layout.addWidget(self._build_input_group())
         layout.addWidget(self._build_detection_group())
         layout.addWidget(self._build_tracking_group())
