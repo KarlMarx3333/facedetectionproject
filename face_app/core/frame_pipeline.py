@@ -298,7 +298,19 @@ class FramePipeline:
         else:
             lines.append("FX: (none)")
         if controls.autoframe_enable:
-            lines.append(f"Autoframe: ON (Zoom {controls.autoframe_zoom:0.2f})")
+            z_set = float(getattr(controls, "autoframe_zoom", 1.0))
+            z_act = state.notes.get("autoframe_zoom_actual")
+            crop_px = state.notes.get("autoframe_crop_px")
+            if isinstance(crop_px, tuple) and len(crop_px) == 2:
+                cw, ch = crop_px
+                if isinstance(z_act, (int, float)):
+                    lines.append(
+                        f"Autoframe: ON (Zoom set {z_set:0.2f}, actual {float(z_act):0.2f}, crop {cw}x{ch})"
+                    )
+                else:
+                    lines.append(f"Autoframe: ON (Zoom set {z_set:0.2f}, crop {cw}x{ch})")
+            else:
+                lines.append(f"Autoframe: ON (Zoom set {z_set:0.2f})")
         else:
             lines.append("Autoframe: OFF")
 

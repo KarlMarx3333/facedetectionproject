@@ -400,7 +400,7 @@ class ControlsWidget(QWidget):
         follow_speed.setSingleStep(0.05)
         follow_speed.setDecimals(2)
         follow_speed.setValue(self._state.autoframe_follow_speed)
-        follow_speed.setToolTip("0.1 = smooth/slow, 1.0 = snap fast")
+        follow_speed.setToolTip("0.1 = very slow drift, 1.0 = fast follow (minimal lag)")
         follow_speed.valueChanged.connect(lambda value: self._set_attr("autoframe_follow_speed", float(value)))
 
         zoom_speed = QDoubleSpinBox()
@@ -408,7 +408,7 @@ class ControlsWidget(QWidget):
         zoom_speed.setSingleStep(0.05)
         zoom_speed.setDecimals(2)
         zoom_speed.setValue(self._state.autoframe_zoom_speed)
-        zoom_speed.setToolTip("0.1 = smooth/slow zoom, 1.0 = snap zoom")
+        zoom_speed.setToolTip("0.1 = very slow drift, 1.0 = fast follow (minimal lag)")
         zoom_speed.valueChanged.connect(lambda value: self._set_attr("autoframe_zoom_speed", float(value)))
 
         deadzone = QDoubleSpinBox()

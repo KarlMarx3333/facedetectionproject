@@ -34,8 +34,10 @@ class AutoframeEffect(Effect):
         if cv2 is None:
             return packet
 
+        dt = clamp(ctx.dt, 0.0, 0.05)
         frame = packet.frame_bgr
         height, width = frame.shape[:2]
+        min_dim = float(min(width, height))
 
         target_info = self._select_target_info(state, ctx, controls)
         target_norm, face_visible, hold_center = target_info
@@ -60,13 +62,19 @@ class AutoframeEffect(Effect):
         if not face_visible and not hold_center:
             zoom = 1.0
 
-        desired_cw = width / zoom
-        desired_ch = height / zoom
+        out_ar = float(width) / float(height)
+        req_w = width / zoom
+        req_h = height / zoom
+
+        if req_w / max(1e-6, req_h) > out_ar:
+            desired_cw = req_w
+            desired_ch = req_w / out_ar
+        else:
+            desired_ch = req_h
+            desired_cw = req_h * out_ar
 
         follow_speed_raw = float(getattr(controls, "autoframe_follow_speed", 0.25))
         zoom_speed_raw = float(getattr(controls, "autoframe_zoom_speed", 0.20))
-        follow_speed = coerce_speed_value(follow_speed_raw)
-        zoom_speed = coerce_speed_value(zoom_speed_raw)
         deadzone = clamp(float(getattr(controls, "autoframe_deadzone", 0.1)), 0.0, 0.5)
 
         if not self._have_state:
@@ -76,8 +84,8 @@ class AutoframeEffect(Effect):
             self._ch_px = desired_ch
             self._have_state = True
 
-        dz_w = desired_cw * deadzone
-        dz_h = desired_ch * deadzone
+        dz_w = self._cw_px * deadzone
+        dz_h = self._ch_px * deadzone
         dz_x0 = self._cx_px - dz_w * 0.5
         dz_y0 = self._cy_px - dz_h * 0.5
         dz_x1 = dz_x0 + dz_w
@@ -91,35 +99,63 @@ class AutoframeEffect(Effect):
                 desired_cx = self._cx_px
                 desired_cy = self._cy_px
 
-        alpha_center = smooth_alpha_from_speed(follow_speed, ctx.dt)
-        alpha_zoom = smooth_alpha_from_speed(zoom_speed, ctx.dt)
+        k_center, max_center_px_s = speed_to_params(
+            follow_speed_raw,
+            min_tau=0.08,
+            max_tau=4.0,
+            min_speed=0.15 * min_dim,
+            max_speed=6.0 * min_dim,
+            gamma=1.8,
+        )
+        k_zoom, max_size_px_s = speed_to_params(
+            zoom_speed_raw,
+            min_tau=0.10,
+            max_tau=6.0,
+            min_speed=0.10 * min_dim,
+            max_speed=4.0 * min_dim,
+            gamma=1.8,
+        )
 
-        self._cx_px = lerp(self._cx_px, desired_cx, alpha_center)
-        self._cy_px = lerp(self._cy_px, desired_cy, alpha_center)
-        self._cw_px = lerp(self._cw_px, desired_cw, alpha_zoom)
-        self._ch_px = lerp(self._ch_px, desired_ch, alpha_zoom)
+        self._cx_px = smooth_with_speed_limit_scalar(self._cx_px, desired_cx, k_center, max_center_px_s, dt)
+        self._cy_px = smooth_with_speed_limit_scalar(self._cy_px, desired_cy, k_center, max_center_px_s, dt)
+        self._cw_px = smooth_with_speed_limit_scalar(self._cw_px, desired_cw, k_zoom, max_size_px_s, dt)
+        self._ch_px = smooth_with_speed_limit_scalar(self._ch_px, desired_ch, k_zoom, max_size_px_s, dt)
 
         min_size = 64.0
         self._cw_px = clamp(self._cw_px, min_size, float(width))
         self._ch_px = clamp(self._ch_px, min_size, float(height))
 
-        x0 = int(round(self._cx_px - self._cw_px * 0.5))
-        y0 = int(round(self._cy_px - self._ch_px * 0.5))
-        x0 = int(clamp(x0, 0, width - int(self._cw_px)))
-        y0 = int(clamp(y0, 0, height - int(self._ch_px)))
+        cur_ar = self._cw_px / max(1e-6, self._ch_px)
+        if abs(cur_ar - out_ar) > 1e-3:
+            self._ch_px = self._cw_px / out_ar
 
-        cw = int(clamp(self._cw_px, 1, width))
-        ch = int(clamp(self._ch_px, 1, height))
+        cw = clamp(self._cw_px, 1.0, float(width))
+        ch = clamp(self._ch_px, 1.0, float(height))
 
-        crop = frame[y0 : y0 + ch, x0 : x0 + cw]
-        if crop.size == 0:
-            return packet
+        cx = clamp(self._cx_px, cw * 0.5, width - cw * 0.5)
+        cy = clamp(self._cy_px, ch * 0.5, height - ch * 0.5)
 
-        resized = cv2.resize(crop, (width, height), interpolation=cv2.INTER_LINEAR)
-        packet.frame_bgr = resized
+        # Final crop size (in source pixels)
+        crop_w = int(round(cw))
+        crop_h = int(round(ch))
+        crop_w = int(clamp(crop_w, 2, width))
+        crop_h = int(clamp(crop_h, 2, height))
+
+        # Clamp center so crop stays fully inside the frame
+        cx = clamp(self._cx_px, crop_w * 0.5, width - crop_w * 0.5)
+        cy = clamp(self._cy_px, crop_h * 0.5, height - crop_h * 0.5)
+
+        # Subpixel crop around (cx, cy) then resize back to output size
+        crop = cv2.getRectSubPix(frame, (crop_w, crop_h), (float(cx), float(cy)))
+        warped = cv2.resize(crop, (width, height), interpolation=cv2.INTER_LINEAR)
+        packet.frame_bgr = warped
 
         if packet.transform is not None:
-            packet.transform.crop_rect_px = (x0, y0, cw, ch)
+            x0 = int(round(cx - crop_w * 0.5))
+            y0 = int(round(cy - crop_h * 0.5))
+            x0 = int(clamp(x0, 0, width - crop_w))
+            y0 = int(clamp(y0, 0, height - crop_h))
+            packet.transform.crop_rect_px = (x0, y0, crop_w, crop_h)
 
         state.notes["autoframe_target_norm"] = (target_x / width, target_y / height)
         state.notes["autoframe_deadzone_norm"] = (
@@ -128,12 +164,20 @@ class AutoframeEffect(Effect):
             clamp01(dz_w / width),
             clamp01(dz_h / height),
         )
-        state.notes["autoframe_crop_norm"] = (
-            clamp01(x0 / width),
-            clamp01(y0 / height),
-            clamp01(cw / width),
-            clamp01(ch / height),
-        )
+        if packet.transform and packet.transform.crop_rect_px:
+            crop_x, crop_y, crop_w, crop_h = packet.transform.crop_rect_px
+            state.notes["autoframe_crop_norm"] = (
+                clamp01(crop_x / width),
+                clamp01(crop_y / height),
+                clamp01(crop_w / width),
+                clamp01(crop_h / height),
+            )
+        state.notes["autoframe_ar_out"] = out_ar
+        state.notes["autoframe_ar_crop"] = float(crop_w) / max(1.0, float(crop_h))
+        state.notes["autoframe_zoom_setting"] = float(getattr(controls, "autoframe_zoom", 1.0))
+        state.notes["autoframe_zoom_active"] = float(zoom)
+        state.notes["autoframe_crop_px"] = (int(crop_w), int(crop_h))
+        state.notes["autoframe_zoom_actual"] = float(width / max(1.0, crop_w))
 
         return packet
 
@@ -246,6 +290,43 @@ def coerce_speed_value(value: float, fps_ref: float = 60.0) -> float:
         return clamp(v, 0.0, 1.0)
     k = v
     return clamp(1.0 - math.exp(-k * (1.0 / fps_ref)), 0.0, 1.0)
+
+
+def speed_to_params(
+    speed_01: float,
+    min_tau: float,
+    max_tau: float,
+    min_speed: float,
+    max_speed: float,
+    gamma: float,
+) -> tuple[float, float]:
+    s = clamp(speed_01, 0.1, 1.0)
+    u = (s - 0.1) / 0.9
+    u = u**gamma
+    tau = (max_tau * (1.0 - u)) + (min_tau * u)
+    k = 1.0 / max(1e-3, tau)
+    max_spd = (min_speed * (1.0 - u)) + (max_speed * u)
+    return k, max_spd
+
+
+def exp_smooth_scalar(cur: float, tgt: float, k: float, dt: float) -> float:
+    if dt <= 0.0:
+        return cur
+    a = 1.0 - math.exp(-k * dt)
+    return cur + (tgt - cur) * a
+
+
+def clamp_step_scalar(cur: float, tgt: float, max_speed: float, dt: float) -> float:
+    if dt <= 0.0:
+        return cur
+    max_step = max_speed * dt
+    d = clamp(tgt - cur, -max_step, max_step)
+    return cur + d
+
+
+def smooth_with_speed_limit_scalar(cur: float, tgt: float, k: float, max_speed: float, dt: float) -> float:
+    interim = clamp_step_scalar(cur, tgt, max_speed, dt)
+    return exp_smooth_scalar(cur, interim, k, dt)
 
 
 def lerp(a: float, b: float, t: float) -> float:
