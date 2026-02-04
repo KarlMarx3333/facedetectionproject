@@ -35,11 +35,11 @@ class ControlsState:
     flip_horizontal: bool = True
 
     autoframe_enable: bool = False
-    autoframe_zoom: float = 1.15
+    autoframe_zoom: float = 1.12
     # Normalized follow/zoom smoothing in [0.1..1.0] (0.1 slow, 1.0 snap).
-    autoframe_follow_speed: float = 0.25
-    autoframe_zoom_speed: float = 0.20
-    autoframe_deadzone: float = 0.10
+    autoframe_follow_speed: float = 0.35
+    autoframe_zoom_speed: float = 0.28
+    autoframe_deadzone: float = 0.08
     autoframe_offset_x: float = 0.0
     autoframe_offset_y: float = -0.05
     autoframe_target: str = "center"
@@ -48,39 +48,39 @@ class ControlsState:
     censor_mode: str = "face"
     censor_method: str = "blur"
     censor_strength: float = 12.0
-    censor_padding: float = 0.12
-    censor_shape: str = "oval"
+    censor_padding: float = 0.15
+    censor_shape: str = "rect"
 
     detection_enable: bool = True
     detection_fps: int = 20
-    detection_downscale: float = 1.0
-    detection_min_face_detection_confidence: float = 0.6
-    detection_min_face_presence_confidence: float = 0.6
-    detection_min_tracking_confidence: float = 0.6
+    detection_downscale: float = 0.75
+    detection_min_face_detection_confidence: float = 0.60
+    detection_min_face_presence_confidence: float = 0.60
+    detection_min_tracking_confidence: float = 0.60
 
     tracking_enable: bool = True
-    tracking_grace_ms: int = 400
-    tracking_smooth_k: float = 12.0
-    tracking_max_speed: float = 2.0
-    tracking_region_pad: float = 0.08
-    tracking_deadzone: float = 0.015
-    tracking_match_radius: float = 0.12
-    tracking_switch_frames: int = 4
-    tracking_switch_margin: float = 0.04
-    tracking_outlier_center_jump: float = 0.25
-    tracking_outlier_area_ratio: float = 2.5
+    tracking_grace_ms: int = 500
+    tracking_smooth_k: float = 10.0
+    tracking_max_speed: float = 1.6
+    tracking_region_pad: float = 0.10
+    tracking_deadzone: float = 0.020
+    tracking_match_radius: float = 0.14
+    tracking_switch_frames: int = 6
+    tracking_switch_margin: float = 0.05
+    tracking_outlier_center_jump: float = 0.22
+    tracking_outlier_area_ratio: float = 2.2
 
     debug_show_fps: bool = True
     debug_show_overlay: bool = True
-    debug_show_landmarks: bool = True
-    debug_show_bbox: bool = True
+    debug_show_landmarks: bool = False
+    debug_show_bbox: bool = False
     debug_freeze_detection: bool = False
     debug_show_tracked: bool = True
-    debug_show_regions: bool = True
+    debug_show_regions: bool = False
     debug_show_crop: bool = True
     debug_show_deadzone: bool = True
-    debug_show_target: bool = True
-    debug_show_censor_rect: bool = True
+    debug_show_target: bool = False
+    debug_show_censor_rect: bool = False
 
 
 class FramePipeline:

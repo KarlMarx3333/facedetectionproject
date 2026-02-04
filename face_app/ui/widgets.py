@@ -202,7 +202,17 @@ class ControlsWidget(QWidget):
         downscale = QComboBox()
         for label in self._downscale_presets.keys():
             downscale.addItem(label)
-        downscale.setCurrentText("1.0x")
+        chosen_label = None
+        for label, value in self._downscale_presets.items():
+            if float(value) == float(self._state.detection_downscale):
+                chosen_label = label
+                break
+        if chosen_label is None:
+            chosen_label = "1.0x"
+            downscale.setCurrentText(chosen_label)
+            self._apply_downscale(chosen_label)
+        else:
+            downscale.setCurrentText(chosen_label)
         downscale.currentTextChanged.connect(self._apply_downscale)
 
         min_detect = QDoubleSpinBox()
