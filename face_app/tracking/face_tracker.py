@@ -48,7 +48,7 @@ class FaceTracker:
         max_speed_center: float = 2.0,
         max_speed_size: float = 2.0,
         region_pad: float = 0.08,
-        max_detection_age_ms: int = 500,
+        max_detection_age_ms: int = 1500,
     ) -> None:
         self._grace_ms = grace_ms
         self._smooth_k_center = smooth_k_center
@@ -57,6 +57,7 @@ class FaceTracker:
         self._max_speed_size = max_speed_size
         self._region_pad = region_pad
         self._max_detection_age_ms = max_detection_age_ms
+        self._tracking_reacquire_anchor_ms = 2500
         self._tracking_deadzone = 0.015
         self._tracking_match_radius = 0.12
         self._tracking_switch_frames = 4
@@ -76,6 +77,8 @@ class FaceTracker:
         self._selection_anchor: Vec2 = (0.5, 0.5)
         self._pending_anchor: Optional[Vec2] = None
         self._pending_count = 0
+        self._anchor_valid_until_ms = 0
+        self._last_anchor: Vec2 = (0.5, 0.5)
 
     def reset(self) -> None:
         self._have_state = False
@@ -90,6 +93,8 @@ class FaceTracker:
         self._selection_anchor = (0.5, 0.5)
         self._pending_anchor = None
         self._pending_count = 0
+        self._anchor_valid_until_ms = 0
+        self._last_anchor = (0.5, 0.5)
 
     def update(
         self,
@@ -99,6 +104,10 @@ class FaceTracker:
         controls,
     ) -> TrackedFaceState:
         grace_ms = int(getattr(controls, "tracking_grace_ms", self._grace_ms))
+        max_age_ms = int(getattr(controls, "tracking_max_detection_age_ms", self._max_detection_age_ms))
+        reacquire_ms = int(
+            getattr(controls, "tracking_reacquire_anchor_ms", self._tracking_reacquire_anchor_ms)
+        )
         smooth_k_center = float(getattr(controls, "tracking_smooth_k", self._smooth_k_center))
         smooth_k_size = float(getattr(controls, "tracking_smooth_k", self._smooth_k_size))
         max_speed_center = float(getattr(controls, "tracking_max_speed", self._max_speed_center))
@@ -116,17 +125,18 @@ class FaceTracker:
         )
 
         if detection_frame is None or not detection_frame.faces:
-            return self._handle_missing(now_ms, grace_ms)
+            return self._handle_missing(now_ms, grace_ms, reacquire_ms)
 
         age_ms = now_ms - detection_frame.timestamp_ms
-        if age_ms > self._max_detection_age_ms:
-            return self._handle_missing(now_ms, grace_ms)
+        if age_ms > max_age_ms:
+            return self._handle_missing(now_ms, grace_ms, reacquire_ms)
 
         face_index, face, switched = self._select_face(
             detection_frame.faces,
             match_radius,
             switch_frames,
             switch_margin,
+            now_ms,
         )
         target_bbox = clamp_rect01(face.bbox_norm)
         if target_bbox[2] <= 0 or target_bbox[3] <= 0:
@@ -151,7 +161,7 @@ class FaceTracker:
                 or area_ratio > outlier_area_ratio
                 or area_ratio < 1.0 / outlier_area_ratio
             ):
-                return self._handle_missing(now_ms, grace_ms)
+                return self._handle_missing(now_ms, grace_ms, reacquire_ms)
 
             # Tracking deadzone for center only to reduce micro-jitter.
             if deadzone > 0.0 and center_jump < deadzone:
@@ -205,6 +215,8 @@ class FaceTracker:
             self._selection_anchor = target_center
         else:
             self._selection_anchor = exp_smooth_vec2(self._selection_anchor, target_center, 8.0, dt)
+        self._last_anchor = self._selection_anchor
+        self._anchor_valid_until_ms = 0
 
         self._have_state = True
         self._last_seen_ms = now_ms
@@ -224,7 +236,7 @@ class FaceTracker:
             mouth_rect_norm=self._mouth_rect,
         )
 
-    def _handle_missing(self, now_ms: int, grace_ms: int) -> TrackedFaceState:
+    def _handle_missing(self, now_ms: int, grace_ms: int, reacquire_ms: int) -> TrackedFaceState:
         if self._have_state and (now_ms - self._last_seen_ms) <= grace_ms:
             age_ms = now_ms - self._last_detection_ts
             return TrackedFaceState(
@@ -240,7 +252,16 @@ class FaceTracker:
                 mouth_rect_norm=self._mouth_rect,
             )
 
-        self.reset()
+        # Lost beyond grace: preserve last anchor briefly for reacquire.
+        if self._have_state:
+            self._last_anchor = self._selection_anchor
+        self._anchor_valid_until_ms = now_ms + max(0, reacquire_ms)
+        self._have_state = False
+        self._last_seen_ms = 0
+        self._last_detection_ts = 0
+        self._last_face_index = -1
+        self._pending_anchor = None
+        self._pending_count = 0
         return TrackedFaceState(
             valid=False,
             stale=False,
@@ -260,12 +281,18 @@ class FaceTracker:
         match_radius: float,
         switch_frames: int,
         switch_margin: float,
+        now_ms: int,
     ) -> tuple[int, FaceDetection, bool]:
         faces_list = list(faces)
         if not faces_list:
             raise ValueError("No faces to select.")
 
-        anchor = self._selection_anchor if self._have_state else (0.5, 0.5)
+        if self._have_state:
+            anchor = self._selection_anchor
+        elif now_ms <= self._anchor_valid_until_ms:
+            anchor = self._last_anchor
+        else:
+            anchor = (0.5, 0.5)
         screen_center = (0.5, 0.5)
 
         centers: list[Vec2] = []

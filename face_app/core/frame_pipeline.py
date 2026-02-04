@@ -54,12 +54,20 @@ class ControlsState:
     detection_enable: bool = True
     detection_fps: int = 20
     detection_downscale: float = 0.75
+    detection_max_faces: int = 1
+    detection_search_enable: bool = True
+    detection_search_after_ms: int = 700
+    detection_search_downscale: float = 1.0
+    detection_watchdog_enable: bool = True
+    detection_watchdog_restart_ms: int = 5000
     detection_min_face_detection_confidence: float = 0.60
     detection_min_face_presence_confidence: float = 0.60
     detection_min_tracking_confidence: float = 0.60
 
     tracking_enable: bool = True
     tracking_grace_ms: int = 500
+    tracking_max_detection_age_ms: int = 1500
+    tracking_reacquire_anchor_ms: int = 2500
     tracking_smooth_k: float = 10.0
     tracking_max_speed: float = 1.6
     tracking_region_pad: float = 0.10
@@ -128,15 +136,22 @@ class FramePipeline:
 
         detection_frame: Optional[DetectionFrame] = None
         detect_status = None
-        detect_fps = None
+        detect_submit_fps = None
+        detect_result_fps = None
         detect_age = None
+        detect_search_mode = None
+        detect_effective_downscale = None
 
         if self._detector is None:
             detect_status = "Detect: unavailable"
         else:
             detection_frame = self._detector.get_latest()
             status = self._detector.get_status()
-            detect_fps = status.get("detect_fps")
+            detect_submit_fps = status.get("submit_fps")
+            detect_result_fps = status.get("result_fps")
+            detect_age = status.get("last_result_age_ms")
+            detect_search_mode = status.get("search_mode_active")
+            detect_effective_downscale = status.get("effective_downscale")
             last_error = status.get("last_error")
             if last_error:
                 detect_status = f"Detect error: {last_error}"
@@ -144,7 +159,8 @@ class FramePipeline:
             if not controls.detection_enable:
                 detect_status = "Detect: disabled"
                 detection_frame = None
-                detect_fps = None
+                detect_submit_fps = None
+                detect_result_fps = None
             elif controls.debug_freeze_detection:
                 detect_status = "Detect: frozen"
 
@@ -177,7 +193,7 @@ class FramePipeline:
             now_ms=now,
             frame_index=self._frame_index,
             render_fps=pipeline_fps,
-            detect_fps=detect_fps,
+            detect_fps=detect_result_fps,
             detect_age_ms=detect_age,
             tracking_age_ms=tracked_state.age_ms if tracked_state and tracked_state.valid else None,
         )
@@ -197,9 +213,12 @@ class FramePipeline:
                 controls,
                 pipeline_fps,
                 detection_frame,
-                detect_fps,
+                detect_submit_fps,
+                detect_result_fps,
                 detect_age,
                 detect_status,
+                detect_search_mode,
+                detect_effective_downscale,
                 tracked_state,
                 tracking_status,
                 effect_names,
@@ -265,9 +284,12 @@ class FramePipeline:
         controls: ControlsState,
         pipeline_fps: float,
         detection_frame: Optional[DetectionFrame],
-        detect_fps: Optional[float],
+        detect_submit_fps: Optional[float],
+        detect_result_fps: Optional[float],
         detect_age: Optional[int],
         detect_status: Optional[str],
+        detect_search_mode: Optional[bool],
+        detect_effective_downscale: Optional[float],
         tracked_state: Optional[TrackedFaceState],
         tracking_status: Optional[str],
         effect_names: list[str],
@@ -280,10 +302,20 @@ class FramePipeline:
             "Stage 6: Autoframe",
             f"Pipeline FPS: {pipeline_fps:0.1f}",
         ]
-        if detect_fps is not None:
-            lines.append(f"Detect FPS: {detect_fps:0.1f}")
+        if detect_submit_fps is not None or detect_result_fps is not None:
+            submit_text = f"{detect_submit_fps:0.1f}" if detect_submit_fps is not None else "--"
+            result_text = f"{detect_result_fps:0.1f}" if detect_result_fps is not None else "--"
+            lines.append(f"Detect FPS: submit {submit_text} / result {result_text}")
         if detect_age is not None:
             lines.append(f"Detect age: {detect_age} ms")
+        if detect_search_mode is not None:
+            mode_text = "ON" if detect_search_mode else "OFF"
+            if detect_effective_downscale is not None:
+                lines.append(
+                    f"Detect search: {mode_text} (scale {float(detect_effective_downscale):0.2f}x)"
+                )
+            else:
+                lines.append(f"Detect search: {mode_text}")
         if detect_status:
             lines.append(detect_status)
 

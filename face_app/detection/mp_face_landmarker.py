@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Tuple
 
 import numpy as np
 
-from .types import DetectionFrame, FaceDetection
 
 
 class MPFaceLandmarker:
@@ -23,9 +23,18 @@ class MPFaceLandmarker:
         min_tracking_confidence: float = 0.6,
     ) -> None:
         self._lock = threading.Lock()
-        self._latest: Optional[DetectionFrame] = None
-        self._last_submit_ts = 0
+        self._pending_raw: Optional[Tuple[int, Any]] = None
+        self._last_submit_ts_ms = 0
+        self._last_result_ts_ms = 0
+        self._last_result_wall: Optional[float] = None
+        self._result_fps = 0.0
         self._closed = False
+
+        self._model_path = model_path
+        self._max_num_faces = max_num_faces
+        self._min_face_detection_confidence = float(min(1.0, max(0.0, min_face_detection_confidence)))
+        self._min_face_presence_confidence = float(min(1.0, max(0.0, min_face_presence_confidence)))
+        self._min_tracking_confidence = float(min(1.0, max(0.0, min_tracking_confidence)))
 
         if not Path(model_path).is_file():
             raise RuntimeError(f"Model not found at {model_path}")
@@ -38,55 +47,29 @@ class MPFaceLandmarker:
             raise RuntimeError("mediapipe is not installed") from exc
 
         self._mp = mp
+        self._mp_tasks = mp_tasks
         self._vision = vision
 
-        min_face_detection_confidence = float(min(1.0, max(0.0, min_face_detection_confidence)))
-        min_face_presence_confidence = float(min(1.0, max(0.0, min_face_presence_confidence)))
-        min_tracking_confidence = float(min(1.0, max(0.0, min_tracking_confidence)))
-
-        base_options = mp_tasks.BaseOptions(model_asset_path=model_path)
-        options_kwargs = {
-            "base_options": base_options,
-            "running_mode": vision.RunningMode.LIVE_STREAM,
-            "num_faces": max_num_faces,
-            "result_callback": self._on_result,
-        }
-        # Some MediaPipe versions may not expose all confidence knobs.
-        try:
-            options = vision.FaceLandmarkerOptions(
-                **options_kwargs,
-                min_face_detection_confidence=min_face_detection_confidence,
-                min_face_presence_confidence=min_face_presence_confidence,
-                min_tracking_confidence=min_tracking_confidence,
-            )
-        except TypeError:
-            try:
-                options = vision.FaceLandmarkerOptions(
-                    **options_kwargs,
-                    min_face_detection_confidence=min_face_detection_confidence,
-                    min_tracking_confidence=min_tracking_confidence,
-                )
-            except TypeError:
-                options = vision.FaceLandmarkerOptions(**options_kwargs)
-        self._landmarker = vision.FaceLandmarker.create_from_options(options)
+        self._landmarker = self._create_landmarker()
 
     def submit(self, frame_rgb: np.ndarray, timestamp_ms: int) -> None:
         if self._closed:
             return
 
-        if timestamp_ms <= self._last_submit_ts:
-            timestamp_ms = self._last_submit_ts + 1
-        self._last_submit_ts = timestamp_ms
+        with self._lock:
+            if timestamp_ms <= self._last_submit_ts_ms:
+                timestamp_ms = self._last_submit_ts_ms + 1
+            self._last_submit_ts_ms = timestamp_ms
+            landmarker = self._landmarker
 
         mp_image = self._mp.Image(
             image_format=self._mp.ImageFormat.SRGB,
             data=frame_rgb,
         )
-        self._landmarker.detect_async(mp_image, timestamp_ms)
+        landmarker.detect_async(mp_image, timestamp_ms)
 
-    def get_latest(self) -> Optional[DetectionFrame]:
-        with self._lock:
-            return self._latest
+    def get_latest(self) -> Optional[Any]:
+        return None
 
     def close(self) -> None:
         if self._closed:
@@ -94,28 +77,67 @@ class MPFaceLandmarker:
         self._closed = True
         self._landmarker.close()
 
-    def _on_result(self, result, output_image, timestamp_ms: int) -> None:  # noqa: ANN001
-        faces = []
-        for face_landmarks in result.face_landmarks:
-            if not face_landmarks:
-                continue
-
-            xs = [lm.x for lm in face_landmarks]
-            ys = [lm.y for lm in face_landmarks]
-            min_x = max(0.0, min(xs))
-            min_y = max(0.0, min(ys))
-            max_x = min(1.0, max(xs))
-            max_y = min(1.0, max(ys))
-
-            bbox = (
-                min_x,
-                min_y,
-                max(0.0, max_x - min_x),
-                max(0.0, max_y - min_y),
-            )
-            landmarks = [(lm.x, lm.y) for lm in face_landmarks]
-            faces.append(FaceDetection(landmarks_2d=landmarks, bbox_norm=bbox))
-
-        frame = DetectionFrame(timestamp_ms=timestamp_ms, faces=faces)
+    def restart(self) -> None:
         with self._lock:
-            self._latest = frame
+            if self._closed:
+                return
+            self._landmarker.close()
+            self._landmarker = self._create_landmarker()
+            self._pending_raw = None
+            self._last_submit_ts_ms = 0
+            self._last_result_ts_ms = 0
+            self._last_result_wall = None
+            self._result_fps = 0.0
+
+    def drain_pending_raw(self) -> Optional[Tuple[int, Any]]:
+        with self._lock:
+            pending = self._pending_raw
+            self._pending_raw = None
+            return pending
+
+    def get_stats(self) -> dict:
+        with self._lock:
+            return {
+                "last_submit_ts_ms": self._last_submit_ts_ms,
+                "last_result_ts_ms": self._last_result_ts_ms,
+                "result_fps": self._result_fps,
+            }
+
+    def _on_result(self, result, output_image, timestamp_ms: int) -> None:  # noqa: ANN001
+        with self._lock:
+            if self._closed:
+                return
+            self._pending_raw = (timestamp_ms, result.face_landmarks)
+            self._last_result_ts_ms = timestamp_ms
+            now = time.perf_counter()
+            if self._last_result_wall is not None:
+                dt = now - self._last_result_wall
+                if dt > 0:
+                    self._result_fps = 1.0 / dt
+            self._last_result_wall = now
+
+    def _create_landmarker(self):
+        base_options = self._mp_tasks.BaseOptions(model_asset_path=self._model_path)
+        options_kwargs = {
+            "base_options": base_options,
+            "running_mode": self._vision.RunningMode.LIVE_STREAM,
+            "num_faces": self._max_num_faces,
+            "result_callback": self._on_result,
+        }
+        try:
+            options = self._vision.FaceLandmarkerOptions(
+                **options_kwargs,
+                min_face_detection_confidence=self._min_face_detection_confidence,
+                min_face_presence_confidence=self._min_face_presence_confidence,
+                min_tracking_confidence=self._min_tracking_confidence,
+            )
+        except TypeError:
+            try:
+                options = self._vision.FaceLandmarkerOptions(
+                    **options_kwargs,
+                    min_face_detection_confidence=self._min_face_detection_confidence,
+                    min_tracking_confidence=self._min_tracking_confidence,
+                )
+            except TypeError:
+                options = self._vision.FaceLandmarkerOptions(**options_kwargs)
+        return self._vision.FaceLandmarker.create_from_options(options)

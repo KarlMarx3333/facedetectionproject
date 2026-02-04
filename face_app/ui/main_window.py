@@ -124,10 +124,10 @@ class MainWindow(QMainWindow):
                 model_path = resource_path("assets/models/face_landmarker.task")
                 self._landmarker = MPFaceLandmarker(
                     model_path=model_path,
-                    max_num_faces=4,
-                    min_face_detection_confidence=detection_config[0],
-                    min_face_presence_confidence=detection_config[1],
-                    min_tracking_confidence=detection_config[2],
+                    max_num_faces=int(detection_config[0]),
+                    min_face_detection_confidence=detection_config[1],
+                    min_face_presence_confidence=detection_config[2],
+                    min_tracking_confidence=detection_config[3],
                 )
                 self._detection_error = ""
                 self._last_detection_config = detection_config
@@ -198,7 +198,11 @@ class MainWindow(QMainWindow):
 
         status = self._detector.get_status()
         error = status.get("last_error")
-        fps = status.get("detect_fps", 0.0)
+        submit_fps = status.get("submit_fps", 0.0)
+        result_fps = status.get("result_fps", 0.0)
+        age_ms = status.get("last_result_age_ms")
+        search_mode = status.get("search_mode_active", False)
+        effective_downscale = status.get("effective_downscale")
 
         if not snapshot.detection_enable:
             self._controls.set_detection_status("Detection disabled (toggle to enable).")
@@ -210,7 +214,17 @@ class MainWindow(QMainWindow):
         elif error:
             self._controls.set_detection_status(f"Detection error: {error}")
         else:
-            self._controls.set_detection_status(f"Detection running ({fps:0.1f} FPS)")
+            age_text = f", age {age_ms} ms" if isinstance(age_ms, (int, float)) else ""
+            search_text = "search ON" if search_mode else "search OFF"
+            ds_text = (
+                f", scale {effective_downscale:0.2f}x"
+                if isinstance(effective_downscale, (int, float))
+                else ""
+            )
+            self._controls.set_detection_status(
+                f"Detection running (submit {submit_fps:0.1f} / results {result_fps:0.1f} FPS"
+                f"{age_text}, {search_text}{ds_text})"
+            )
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.stop_detector()
@@ -219,8 +233,9 @@ class MainWindow(QMainWindow):
         self._capture.stop()
         super().closeEvent(event)
 
-    def _get_detection_config(self, controls: ControlsState) -> tuple[float, float, float]:
+    def _get_detection_config(self, controls: ControlsState) -> tuple[int, float, float, float]:
         return (
+            int(getattr(controls, "detection_max_faces", 1)),
             float(getattr(controls, "detection_min_face_detection_confidence", 0.6)),
             float(getattr(controls, "detection_min_face_presence_confidence", 0.6)),
             float(getattr(controls, "detection_min_tracking_confidence", 0.6)),

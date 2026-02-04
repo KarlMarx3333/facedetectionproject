@@ -104,6 +104,11 @@ class ControlsWidget(QWidget):
             "0.75x": 0.75,
             "0.5x": 0.5,
         }
+        self._search_downscale_presets = {
+            "1.0x": 1.0,
+            "0.75x": 0.75,
+            "0.5x": 0.5,
+        }
 
         layout = QVBoxLayout(content)
         layout.addWidget(self._build_input_group())
@@ -215,6 +220,51 @@ class ControlsWidget(QWidget):
             downscale.setCurrentText(chosen_label)
         downscale.currentTextChanged.connect(self._apply_downscale)
 
+        max_faces = QSpinBox()
+        max_faces.setRange(1, 4)
+        max_faces.setValue(self._state.detection_max_faces)
+        max_faces.valueChanged.connect(lambda value: self._set_attr("detection_max_faces", int(value)))
+
+        search_enable = QCheckBox("Search Mode")
+        search_enable.setChecked(self._state.detection_search_enable)
+        search_enable.toggled.connect(lambda value: self._set_attr("detection_search_enable", bool(value)))
+
+        search_after = QSpinBox()
+        search_after.setRange(100, 5000)
+        search_after.setSingleStep(100)
+        search_after.setValue(self._state.detection_search_after_ms)
+        search_after.valueChanged.connect(
+            lambda value: self._set_attr("detection_search_after_ms", int(value))
+        )
+
+        search_downscale = QComboBox()
+        for label in self._search_downscale_presets.keys():
+            search_downscale.addItem(label)
+        search_label = None
+        for label, value in self._search_downscale_presets.items():
+            if float(value) == float(self._state.detection_search_downscale):
+                search_label = label
+                break
+        if search_label is None:
+            search_label = "1.0x"
+            search_downscale.setCurrentText(search_label)
+            self._apply_search_downscale(search_label)
+        else:
+            search_downscale.setCurrentText(search_label)
+        search_downscale.currentTextChanged.connect(self._apply_search_downscale)
+
+        watchdog_enable = QCheckBox("Watchdog Restart")
+        watchdog_enable.setChecked(self._state.detection_watchdog_enable)
+        watchdog_enable.toggled.connect(lambda value: self._set_attr("detection_watchdog_enable", bool(value)))
+
+        watchdog_ms = QSpinBox()
+        watchdog_ms.setRange(1000, 20000)
+        watchdog_ms.setSingleStep(500)
+        watchdog_ms.setValue(self._state.detection_watchdog_restart_ms)
+        watchdog_ms.valueChanged.connect(
+            lambda value: self._set_attr("detection_watchdog_restart_ms", int(value))
+        )
+
         min_detect = QDoubleSpinBox()
         min_detect.setRange(0.0, 1.0)
         min_detect.setSingleStep(0.05)
@@ -252,6 +302,12 @@ class ControlsWidget(QWidget):
         layout.addRow("", enable)
         layout.addRow("FPS", fps)
         layout.addRow("Downscale", downscale)
+        layout.addRow("Max Faces", max_faces)
+        layout.addRow("", search_enable)
+        layout.addRow("Search After (ms)", search_after)
+        layout.addRow("Search Downscale", search_downscale)
+        layout.addRow("", watchdog_enable)
+        layout.addRow("Watchdog (ms)", watchdog_ms)
         layout.addRow("Min Detect", min_detect)
         layout.addRow("Min Presence", min_presence)
         layout.addRow("Min Track", min_tracking)
@@ -273,6 +329,22 @@ class ControlsWidget(QWidget):
         grace.setRange(0, 2000)
         grace.setValue(self._state.tracking_grace_ms)
         grace.valueChanged.connect(lambda value: self._set_attr("tracking_grace_ms", int(value)))
+
+        max_age = QSpinBox()
+        max_age.setRange(200, 5000)
+        max_age.setSingleStep(100)
+        max_age.setValue(self._state.tracking_max_detection_age_ms)
+        max_age.valueChanged.connect(
+            lambda value: self._set_attr("tracking_max_detection_age_ms", int(value))
+        )
+
+        reacquire = QSpinBox()
+        reacquire.setRange(0, 10000)
+        reacquire.setSingleStep(250)
+        reacquire.setValue(self._state.tracking_reacquire_anchor_ms)
+        reacquire.valueChanged.connect(
+            lambda value: self._set_attr("tracking_reacquire_anchor_ms", int(value))
+        )
 
         smooth_k = QDoubleSpinBox()
         smooth_k.setRange(1.0, 30.0)
@@ -345,6 +417,8 @@ class ControlsWidget(QWidget):
 
         layout.addRow("", enable)
         layout.addRow("Grace (ms)", grace)
+        layout.addRow("Max Detect Age", max_age)
+        layout.addRow("Reacquire (ms)", reacquire)
         layout.addRow("Smooth k", smooth_k)
         layout.addRow("Max speed", max_speed)
         layout.addRow("Region pad", region_pad)
@@ -368,6 +442,11 @@ class ControlsWidget(QWidget):
         if label not in self._downscale_presets:
             return
         self._set_attr("detection_downscale", float(self._downscale_presets[label]))
+
+    def _apply_search_downscale(self, label: str) -> None:
+        if label not in self._search_downscale_presets:
+            return
+        self._set_attr("detection_search_downscale", float(self._search_downscale_presets[label]))
 
     def _handle_start(self) -> None:
         if self._on_start_camera:
