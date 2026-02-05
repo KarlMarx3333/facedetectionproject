@@ -1,0 +1,124 @@
+# Face App
+
+A Python desktop app that captures webcam video, runs MediaPipe Face Landmarker, applies tracking/smoothing and effects (auto-framing + censoring), and renders a live preview with a PySide6 UI.
+
+## Features
+- Live webcam preview
+- MediaPipe Face Landmarker (Tasks API, LIVE_STREAM)
+- Tracking + smoothing for a stable primary face
+- Auto-framing controls (zoom, follow speed, zoom speed, offsets, deadzone, target)
+- Censoring: face / eyes / mouth with blur, pixelate, solid, or bar; rect/oval shapes
+- Debug overlays for FPS, detection/tracking status, crop/deadzone, and more
+
+## Quick Start
+
+### Python
+Use a recent Python 3.x (the repo doesn’t pin a specific minor version).
+
+### Install
+```bash
+python -m pip install -r requirements.txt
+```
+
+### Model asset
+The app expects the Face Landmarker model at:
+```
+face_app/assets/models/face_landmarker.task
+```
+If the model is missing or empty, detection will be disabled and the UI will show an error. Download the official MediaPipe Face Landmarker `.task` model and place it at that path.
+
+### Run
+```bash
+python -m face_app.app
+```
+
+## Controls Overview
+
+### Input
+- Device index, resolution, FPS
+- Flip horizontal
+- Start/Stop/Restart camera
+
+### Detection
+- Enable detection
+- FPS cap
+- Downscale (0.5x / 0.75x / 1.0x)
+- Max faces
+- Search mode (full-res when results are missing for a period)
+- Watchdog restart (auto-restart landmarker on stalls)
+- Confidence thresholds (min detection/presence/tracking)
+
+### Tracking
+- Enable tracking
+- Grace period (hold last result briefly)
+- Max detection age
+- Reacquire anchor window
+- Smoothing + max speed
+- Deadzone + matching/switching thresholds
+- Outlier rejection thresholds
+
+### Auto-frame
+- Enable auto-framing
+- Zoom, follow speed, zoom speed
+- Deadzone
+- Offsets (X/Y)
+- Target (center or nose)
+
+### Censor
+- Enable censor
+- Mode: face / eyes / mouth
+- Method: blur / pixelate / solid / bar
+- Shape: rect / oval
+- Strength + padding
+
+### Debug
+- Overlay and FPS
+- Landmarks / bbox
+- Tracked rects + regions
+- Auto-frame crop/deadzone/target
+- Censor rects
+
+## Troubleshooting
+- **Camera won’t open**: try a different device index, verify camera permissions, or close other apps using the camera.
+- **Detection not running**: ensure the model file exists at `face_app/assets/models/face_landmarker.task` and MediaPipe is installed. Check the Detection status label.
+- **Performance**: lower detection FPS or use Downscale; disable landmarks/bbox overlays.
+
+## Repo Layout
+```
+face_app/
+  app.py
+  core/
+    capture.py
+    frame_pipeline.py
+    pipeline_state.py
+    pipeline_types.py
+    threading.py
+    timing.py
+  detection/
+    mp_face_landmarker.py
+    types.py
+  effects/
+    base.py
+    chain.py
+    autoframe.py
+    censor_face.py
+    censor_eyes.py
+    censor_mouth.py
+    utils.py
+  tracking/
+    face_tracker.py
+    smoothing.py
+  ui/
+    main_window.py
+    widgets.py
+Docs/
+  DESIGN_SPEC.md
+  DESIGN_PLAN.md
+```
+
+## License
+No license file found in this repo.
+
+## Known limitations
+- Detection confidence scores aren’t exposed by the current MediaPipe landmarks output, so `FaceDetection.confidence` is treated as `1.0`.
+- There is no recording or virtual camera output in the current codebase.
