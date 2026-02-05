@@ -245,6 +245,9 @@ class FramePipeline:
                 effects.append(self._fx_censor_eyes)
             elif mode == "mouth":
                 effects.append(self._fx_censor_mouth)
+            elif mode == "eyes_mouth":
+                effects.append(self._fx_censor_eyes)
+                effects.append(self._fx_censor_mouth)
 
         return effects
 

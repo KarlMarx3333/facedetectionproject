@@ -552,12 +552,14 @@ class ControlsWidget(QWidget):
         enable.toggled.connect(lambda value: self._set_attr("censor_enable", bool(value)))
 
         mode = QComboBox()
-        mode.addItems(["face", "eyes", "mouth"])
+        mode.addItems(["face", "eyes", "mouth", "eyes_mouth"])
         mode.setCurrentText(self._state.censor_mode)
         mode.currentTextChanged.connect(lambda value: self._set_attr("censor_mode", str(value)))
 
         method = QComboBox()
-        method.addItems(["blur", "pixelate", "solid", "bar"])
+        method.addItems(["blur", "pixelate", "solid"])
+        if self._state.censor_method == "bar":
+            self._set_attr("censor_method", "solid")
         method.setCurrentText(self._state.censor_method)
         method.currentTextChanged.connect(lambda value: self._set_attr("censor_method", str(value)))
 

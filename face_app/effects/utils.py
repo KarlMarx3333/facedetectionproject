@@ -98,6 +98,53 @@ def apply_masked_effect(roi: np.ndarray, effected: np.ndarray, mask_u8: np.ndarr
     return (roi * (1.0 - alpha) + effected * alpha).astype(np.uint8)
 
 
+def apply_effect_in_poly(
+    frame_bgr: np.ndarray,
+    poly_pts_xy_int: np.ndarray,
+    method: str,
+    strength: float,
+    solid_color_bgr: Tuple[int, int, int] = (0, 0, 0),
+) -> None:
+    if cv2 is None or poly_pts_xy_int.size == 0:
+        return
+
+    x, y, w, h = cv2.boundingRect(poly_pts_xy_int)
+    rect = clamp_rect(x, y, w, h, frame_bgr.shape[1], frame_bgr.shape[0])
+    if rect is None:
+        return
+    x, y, w, h = rect
+    if w <= 1 or h <= 1:
+        return
+
+    roi = frame_bgr[y : y + h, x : x + w]
+    if roi.size == 0:
+        return
+
+    pts = poly_pts_xy_int.copy()
+    pts[:, 0] -= x
+    pts[:, 1] -= y
+
+    mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillConvexPoly(mask, pts, 255)
+
+    method = method if method != "bar" else "solid"
+    if method == "pixelate":
+        block = int(max(4, min(80, strength)))
+        effected = roi.copy()
+        pixelate_region(effected, (0, 0, w, h), block)
+    elif method == "solid":
+        effected = np.zeros_like(roi)
+        effected[:] = solid_color_bgr
+    else:
+        sigma = max(0.0, min(40.0, strength))
+        effected = gaussian_blur_fast(roi, sigma)
+
+    if mask.dtype == np.uint8:
+        cv2.copyTo(effected, mask, roi)
+    else:
+        roi[:] = apply_masked_effect(roi, effected, mask)
+
+
 def gaussian_blur_fast(img: np.ndarray, sigma: float) -> np.ndarray:
     if cv2 is None or sigma <= 0:
         return img

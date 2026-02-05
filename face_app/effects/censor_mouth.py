@@ -7,24 +7,11 @@ from typing import Optional, Tuple
 import numpy as np
 
 from .base import Effect
-from .utils import (
-    apply_masked_effect,
-    bar_region,
-    blur_region,
-    clamp_rect,
-    create_oval_mask,
-    expand_rect_norm_by_padding_frac,
-    gaussian_blur_fast,
-    pixelate_region,
-    rect_from_landmarks_norm,
-    rect_norm_to_px,
-    solid_region,
-)
+from .utils import apply_effect_in_poly
 from ..core.pipeline_state import PipelineState
 from ..core.pipeline_types import FrameContext, FramePacket
 from ..detection.landmark_indices import MOUTH_IDX
 from ..detection.types import FaceDetection
-from ..tracking.face_tracker import TrackedFaceState
 
 try:
     import cv2
@@ -44,116 +31,122 @@ class CensorMouthEffect(Effect):
         frame = packet.frame_bgr
         height, width = frame.shape[:2]
 
-        rect_norm = self._select_rect_norm(state, controls)
-        if rect_norm is None:
-            return packet
-
-        rect_px = map_norm_rect_to_output_px(rect_norm, packet)
-        if rect_px is None:
-            return packet
-        rect_px = clamp_rect(rect_px[0], rect_px[1], rect_px[2], rect_px[3], width, height)
-        if rect_px is None:
+        face = self._select_face(state)
+        if face is None:
             return packet
 
         method = str(getattr(controls, "censor_method", "blur"))
-        shape = str(getattr(controls, "censor_shape", "oval"))
+        if method == "bar":
+            method = "solid"
         strength = float(getattr(controls, "censor_strength", 12.0))
+        pad = float(getattr(controls, "censor_padding", 0.12))
 
-        if shape == "oval":
-            self._apply_oval(frame, rect_px, method, strength)
-        else:
-            self._apply_rect(frame, rect_px, method, strength)
+        poly, bbox = build_mouth_poly(face.landmarks_2d, packet, pad)
+        if poly is None:
+            return packet
 
-        state.notes["censor_mouth_rect_px"] = rect_px
-        state.notes["censor_mouth_shape"] = shape
+        apply_effect_in_poly(frame, poly, method, strength, (0, 0, 0))
+
+        if bbox is not None:
+            state.notes["censor_mouth_rect_px"] = bbox
+            state.notes["censor_mouth_shape"] = "rect"
 
         return packet
 
-    def _apply_rect(self, frame: np.ndarray, rect: Tuple[int, int, int, int], method: str, strength: float) -> None:
-        if method == "pixelate":
-            block = int(max(4, min(80, strength)))
-            pixelate_region(frame, rect, block)
-        elif method == "solid":
-            solid_region(frame, rect, (0, 0, 0))
-        elif method == "bar":
-            bar_region(frame, rect, (0, 0, 0))
-        else:
-            sigma = max(0.0, min(40.0, strength))
-            blur_region(frame, rect, sigma)
-
-    def _apply_oval(self, frame: np.ndarray, rect: Tuple[int, int, int, int], method: str, strength: float) -> None:
-        x, y, w, h = rect
-        roi = frame[y : y + h, x : x + w]
-        if roi.size == 0:
-            return
-
-        mask = create_oval_mask(w, h)
-        if method == "pixelate":
-            block = int(max(4, min(80, strength)))
-            effected = roi.copy()
-            pixelate_region(effected, (0, 0, w, h), block)
-        elif method == "solid":
-            effected = np.zeros_like(roi)
-        elif method == "bar":
-            effected = np.zeros_like(roi)
-        else:
-            sigma = max(0.0, min(40.0, strength))
-            effected = gaussian_blur_fast(roi, sigma)
-
-        if mask.dtype == np.uint8:
-            cv2.copyTo(effected, mask, roi)
-        else:
-            blended = apply_masked_effect(roi, effected, mask)
-            roi[:] = blended
-
-    def _select_rect_norm(self, state: PipelineState, controls) -> Optional[Tuple[float, float, float, float]]:
-        tracked: Optional[TrackedFaceState] = state.tracked
-        pad = float(getattr(controls, "censor_padding", 0.12))
-        if tracked and tracked.valid:
-            # Apply padding post-selection so it affects tracking + detections uniformly.
-            return expand_rect_norm_by_padding_frac(tracked.mouth_rect_norm, pad)
-
+    def _select_face(self, state: PipelineState) -> Optional[FaceDetection]:
         detections = state.detections
         if not detections or not detections.faces:
             return None
-
-        face = largest_face(detections.faces)
-        if face is None:
-            return None
-
-        base = rect_from_landmarks_norm(face.landmarks_2d, MOUTH_IDX, 0.0)
-        # Apply padding after selecting base rect to avoid double-padding.
-        if base is None:
-            return None
-        return expand_rect_norm_by_padding_frac(base, pad)
+        if state.tracked and state.tracked.valid:
+            idx = state.tracked.face_index
+            if 0 <= idx < len(detections.faces):
+                return detections.faces[idx]
+        return largest_face(detections.faces)
 
 
-def map_norm_rect_to_output_px(
-    rect_norm: Tuple[float, float, float, float],
+def map_norm_point_to_output_px(
+    x_norm: float,
+    y_norm: float,
     packet: FramePacket,
-) -> Optional[Tuple[int, int, int, int]]:
-    x, y, w, h = rect_norm
+) -> Optional[Tuple[float, float]]:
     src_w, src_h = packet.transform.src_size
     dst_w, dst_h = packet.transform.dst_size
 
     if packet.transform.crop_rect_px is None:
-        return rect_norm_to_px(rect_norm, dst_w, dst_h)
+        return (x_norm * dst_w, y_norm * dst_h)
 
     crop_x, crop_y, crop_w, crop_h = packet.transform.crop_rect_px
     if crop_w <= 0 or crop_h <= 0:
         return None
 
-    abs_x = x * src_w
-    abs_y = y * src_h
-    abs_w = w * src_w
-    abs_h = h * src_h
+    abs_x = x_norm * src_w
+    abs_y = y_norm * src_h
 
     out_x = (abs_x - crop_x) / crop_w * dst_w
     out_y = (abs_y - crop_y) / crop_h * dst_h
-    out_w = abs_w / crop_w * dst_w
-    out_h = abs_h / crop_h * dst_h
 
-    return (int(out_x), int(out_y), int(out_w), int(out_h))
+    return (out_x, out_y)
+
+
+def build_mouth_poly(
+    landmarks: list[Tuple[float, float]],
+    packet: FramePacket,
+    pad: float,
+) -> tuple[Optional[np.ndarray], Optional[Tuple[int, int, int, int]]]:
+    points = _map_points(landmarks, MOUTH_IDX, packet)
+    if not points:
+        return None, None
+
+    cx, cy = _mean_point(points)
+    dx = [abs(p[0] - cx) for p in points]
+    dy = [abs(p[1] - cy) for p in points]
+    half_w = max(dx) if dx else 0.0
+    half_h = max(dy) if dy else 0.0
+
+    max_dim = max(half_w, half_h, 1.0)
+    half_w += pad * max_dim
+    half_h += pad * max_dim
+
+    x0 = int(round(cx - half_w))
+    y0 = int(round(cy - half_h))
+    w = int(round(half_w * 2.0))
+    h = int(round(half_h * 2.0))
+    rect = (x0, y0, w, h)
+    poly = _rect_to_poly(rect)
+    return poly, rect
+
+
+def _map_points(
+    landmarks: list[Tuple[float, float]],
+    indices: list[int],
+    packet: FramePacket,
+) -> list[Tuple[float, float]]:
+    points: list[Tuple[float, float]] = []
+    for idx in indices:
+        if 0 <= idx < len(landmarks):
+            pt = map_norm_point_to_output_px(landmarks[idx][0], landmarks[idx][1], packet)
+            if pt is not None:
+                points.append(pt)
+    return points
+
+
+def _mean_point(points: list[Tuple[float, float]]) -> Tuple[float, float]:
+    sx = sum(p[0] for p in points)
+    sy = sum(p[1] for p in points)
+    return (sx / len(points), sy / len(points))
+
+
+def _rect_to_poly(rect: Tuple[int, int, int, int]) -> np.ndarray:
+    x, y, w, h = rect
+    return np.array(
+        [
+            [x, y],
+            [x + w, y],
+            [x + w, y + h],
+            [x, y + h],
+        ],
+        dtype=np.int32,
+    )
 
 
 def largest_face(faces: list[FaceDetection]) -> Optional[FaceDetection]:

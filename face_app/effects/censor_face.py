@@ -9,7 +9,6 @@ import numpy as np
 from .base import Effect
 from .utils import (
     apply_masked_effect,
-    bar_region,
     blur_region,
     clamp_rect,
     create_oval_mask,
@@ -62,6 +61,8 @@ class CensorFaceEffect(Effect):
             return packet
 
         method = str(getattr(controls, "censor_method", "blur"))
+        if method == "bar":
+            method = "solid"
         shape = str(getattr(controls, "censor_shape", "oval"))
         strength = float(getattr(controls, "censor_strength", 12.0))
 
@@ -82,8 +83,6 @@ class CensorFaceEffect(Effect):
             pixelate_region(frame, rect, block)
         elif method == "solid":
             solid_region(frame, rect, (0, 0, 0))
-        elif method == "bar":
-            bar_region(frame, rect, (0, 0, 0))
         else:
             sigma = max(0.0, min(40.0, strength))
             blur_region(frame, rect, sigma)
@@ -100,8 +99,6 @@ class CensorFaceEffect(Effect):
             effected = roi.copy()
             pixelate_region(effected, (0, 0, w, h), block)
         elif method == "solid":
-            effected = np.zeros_like(roi)
-        elif method == "bar":
             effected = np.zeros_like(roi)
         else:
             sigma = max(0.0, min(40.0, strength))
