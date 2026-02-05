@@ -69,6 +69,7 @@ class ControlsWidget(QWidget):
         on_restart_camera: Optional[Callable[[ControlsState], None]] = None,
         on_toggle_detection: Optional[Callable[[ControlsState], None]] = None,
         on_restart_detection: Optional[Callable[[ControlsState], None]] = None,
+        on_toggle_output_window: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(parent)
         self._state = ControlsState()
@@ -77,6 +78,7 @@ class ControlsWidget(QWidget):
         self._on_restart_camera = on_restart_camera
         self._on_toggle_detection = on_toggle_detection
         self._on_restart_detection = on_restart_detection
+        self._on_toggle_output_window = on_toggle_output_window
 
         root_layout = QVBoxLayout(self)
         root_layout.setContentsMargins(0, 0, 0, 0)
@@ -469,6 +471,10 @@ class ControlsWidget(QWidget):
         if self._on_restart_detection:
             self._on_restart_detection(self.get_controls_snapshot())
 
+    def _handle_toggle_output_window(self) -> None:
+        if self._on_toggle_output_window:
+            self._on_toggle_output_window()
+
     def _build_autoframe_group(self) -> QGroupBox:
         group = QGroupBox("Auto-frame")
         layout = QFormLayout(group)
@@ -627,6 +633,10 @@ class ControlsWidget(QWidget):
         show_target.setChecked(self._state.debug_show_target)
         show_target.toggled.connect(lambda value: self._set_attr("debug_show_target", bool(value)))
 
+        output_button = QPushButton("Output Window")
+        output_button.setToolTip("Show/Hide clean program output window for OBS capture")
+        output_button.clicked.connect(self._handle_toggle_output_window)
+
         layout.addRow("", show_fps)
         layout.addRow("", show_overlay)
         layout.addRow("", show_landmarks)
@@ -637,6 +647,7 @@ class ControlsWidget(QWidget):
         layout.addRow("", show_crop)
         layout.addRow("", show_deadzone)
         layout.addRow("", show_target)
+        layout.addRow("", output_button)
         layout.addRow("", self._ui_fps_label)
 
         return group

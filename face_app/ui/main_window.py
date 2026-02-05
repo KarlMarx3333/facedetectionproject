@@ -10,6 +10,7 @@ from ..core.frame_pipeline import ControlsState, FramePipeline
 from ..core.threading import DetectorWorker
 from ..core.timing import RollingFPS, clamp_dt, monotonic_time, resource_path
 from ..detection.mp_face_landmarker import MPFaceLandmarker
+from .output_window import OutputWindow
 from .widgets import ControlsWidget, PreviewWidget
 
 
@@ -24,7 +25,8 @@ class MainWindow(QMainWindow):
         self._landmarker: MPFaceLandmarker | None = None
         self._detector: DetectorWorker | None = None
         self._detection_error = ""
-        self._last_detection_config: tuple[float, float, float] | None = None
+        self._last_detection_config: tuple[int, float, float, float] | None = None
+        self._output_window: OutputWindow | None = None
 
         self._preview = PreviewWidget(self)
         self._controls = ControlsWidget(
@@ -34,6 +36,7 @@ class MainWindow(QMainWindow):
             on_restart_camera=self.restart_camera_from_controls,
             on_toggle_detection=self.toggle_detection_from_controls,
             on_restart_detection=self.restart_detection_from_controls,
+            on_toggle_output_window=self.toggle_output_window,
         )
 
         central = QWidget(self)
@@ -159,11 +162,13 @@ class MainWindow(QMainWindow):
         dt = clamp_dt(now - self._last_time)
         self._last_time = now
 
-        frame = self._pipeline.tick(dt)
+        result = self._pipeline.tick(dt)
         fps = self._ui_fps.update(dt)
 
-        self._preview.set_frame(frame)
+        self._preview.set_frame(result.preview_bgr)
         self._controls.set_ui_fps(fps)
+        if self._output_window is not None and self._output_window.isVisible():
+            self._output_window.set_frame(result.output_bgr)
 
         self._sync_capture_status()
         self._sync_detection_status()
@@ -227,6 +232,8 @@ class MainWindow(QMainWindow):
             )
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self._output_window is not None:
+            self._output_window.close()
         self.stop_detector()
         if self._landmarker is not None:
             self._landmarker.close()
@@ -240,3 +247,14 @@ class MainWindow(QMainWindow):
             float(getattr(controls, "detection_min_face_presence_confidence", 0.6)),
             float(getattr(controls, "detection_min_tracking_confidence", 0.6)),
         )
+
+    def toggle_output_window(self) -> None:
+        if self._output_window is None:
+            self._output_window = OutputWindow(self)
+            self._output_window.show()
+            return
+        if self._output_window.isVisible():
+            self._output_window.close()
+            self._output_window = None
+        else:
+            self._output_window.show()

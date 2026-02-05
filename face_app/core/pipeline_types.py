@@ -36,6 +36,14 @@ class FramePacket:
     transform: FrameTransform
 
 
+@dataclass
+class RenderResult:
+    """Output + preview frames. output_bgr is always clean."""
+
+    output_bgr: np.ndarray
+    preview_bgr: np.ndarray
+
+
 def make_identity_transform(width: int, height: int) -> FrameTransform:
     return FrameTransform(src_size=(width, height), dst_size=(width, height), crop_rect_px=None)
 

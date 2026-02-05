@@ -9,7 +9,7 @@ import numpy as np
 
 from .capture import CaptureService
 from .pipeline_state import PipelineState
-from .pipeline_types import FrameContext, FramePacket, make_identity_transform
+from .pipeline_types import FrameContext, FramePacket, RenderResult, make_identity_transform
 from .timing import RollingFPS, now_ms
 from ..detection.types import DetectionFrame
 from ..effects import AutoframeEffect, CensorEyesEffect, CensorFaceEffect, CensorMouthEffect, EffectChain
@@ -115,17 +115,18 @@ class FramePipeline:
     def set_detector(self, detector: Optional[DetectorWorker]) -> None:
         self._detector = detector
 
-    def tick(self, dt: float) -> np.ndarray:
+    def tick(self, dt: float) -> RenderResult:
         self._frame_index += 1
         controls = self._get_controls_snapshot()
         pipeline_fps = self._fps.update(dt)
 
         frame, capture_ts = self._capture.read_latest()
         if frame is None:
-            return self._placeholder_frame(controls, pipeline_fps, self._capture.last_error())
+            placeholder = self._placeholder_frame(controls, pipeline_fps, self._capture.last_error())
+            return RenderResult(output_bgr=placeholder, preview_bgr=placeholder)
 
         if cv2 is None:
-            return frame
+            return RenderResult(output_bgr=frame, preview_bgr=frame)
 
         if controls.flip_horizontal:
             output = cv2.flip(frame, 1)
@@ -207,9 +208,12 @@ class FramePipeline:
 
         packet = EffectChain(active_effects).apply(packet, ctx, state, controls)
 
+        output_bgr = packet.frame_bgr
+        preview_bgr = output_bgr
         if controls.debug_show_overlay:
+            preview_bgr = output_bgr.copy()
             self._draw_overlay(
-                packet.frame_bgr,
+                preview_bgr,
                 controls,
                 pipeline_fps,
                 detection_frame,
@@ -226,7 +230,7 @@ class FramePipeline:
                 packet.transform,
             )
 
-        return packet.frame_bgr
+        return RenderResult(output_bgr=output_bgr, preview_bgr=preview_bgr)
 
     def _build_effects_list(self, controls: ControlsState) -> list:
         effects = []
