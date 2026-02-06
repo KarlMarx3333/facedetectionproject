@@ -255,6 +255,49 @@ class ControlsWidget(QWidget):
             search_downscale.setCurrentText(search_label)
         search_downscale.currentTextChanged.connect(self._apply_search_downscale)
 
+        assist_enable = QCheckBox("Reacquire Assist")
+        assist_enable.setChecked(self._state.detection_assist_enable)
+        assist_enable.toggled.connect(
+            lambda value: self._set_attr("detection_assist_enable", bool(value))
+        )
+
+        assist_fps = QSpinBox()
+        assist_fps.setRange(1, 30)
+        assist_fps.setValue(self._state.detection_assist_fps)
+        assist_fps.valueChanged.connect(
+            lambda value: self._set_attr("detection_assist_fps", int(value))
+        )
+
+        assist_pad = QDoubleSpinBox()
+        assist_pad.setRange(0.0, 1.0)
+        assist_pad.setSingleStep(0.05)
+        assist_pad.setDecimals(2)
+        assist_pad.setValue(self._state.detection_assist_roi_pad)
+        assist_pad.valueChanged.connect(
+            lambda value: self._set_attr("detection_assist_roi_pad", float(value))
+        )
+
+        assist_min_conf = QDoubleSpinBox()
+        assist_min_conf.setRange(0.0, 1.0)
+        assist_min_conf.setSingleStep(0.05)
+        assist_min_conf.setDecimals(2)
+        assist_min_conf.setValue(self._state.detection_assist_face_detector_min_conf)
+        assist_min_conf.valueChanged.connect(
+            lambda value: self._set_attr("detection_assist_face_detector_min_conf", float(value))
+        )
+
+        assist_small_area = QDoubleSpinBox()
+        assist_small_area.setRange(0.0, 0.2)
+        assist_small_area.setSingleStep(0.005)
+        assist_small_area.setDecimals(3)
+        assist_small_area.setValue(self._state.detection_assist_small_face_area)
+        assist_small_area.setToolTip(
+            "If face bbox area is below this, keep assist active even when tracking."
+        )
+        assist_small_area.valueChanged.connect(
+            lambda value: self._set_attr("detection_assist_small_face_area", float(value))
+        )
+
         watchdog_enable = QCheckBox("Watchdog Restart")
         watchdog_enable.setChecked(self._state.detection_watchdog_enable)
         watchdog_enable.toggled.connect(lambda value: self._set_attr("detection_watchdog_enable", bool(value)))
@@ -308,6 +351,11 @@ class ControlsWidget(QWidget):
         layout.addRow("", search_enable)
         layout.addRow("Search After (ms)", search_after)
         layout.addRow("Search Downscale", search_downscale)
+        layout.addRow("", assist_enable)
+        layout.addRow("Assist FPS", assist_fps)
+        layout.addRow("Assist ROI Pad", assist_pad)
+        layout.addRow("Assist Min Conf", assist_min_conf)
+        layout.addRow("Assist Small Face Area", assist_small_area)
         layout.addRow("", watchdog_enable)
         layout.addRow("Watchdog (ms)", watchdog_ms)
         layout.addRow("Min Detect", min_detect)

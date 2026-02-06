@@ -208,6 +208,9 @@ class MainWindow(QMainWindow):
         age_ms = status.get("last_result_age_ms")
         search_mode = status.get("search_mode_active", False)
         effective_downscale = status.get("effective_downscale")
+        assist_active = status.get("assist_active", False)
+        assist_roi = status.get("assist_roi_px")
+        assist_info = status.get("assist_info")
 
         if not snapshot.detection_enable:
             self._controls.set_detection_status("Detection disabled (toggle to enable).")
@@ -226,9 +229,17 @@ class MainWindow(QMainWindow):
                 if isinstance(effective_downscale, (int, float))
                 else ""
             )
+            assist_text = ""
+            if assist_active:
+                if isinstance(assist_roi, (tuple, list)) and len(assist_roi) == 2:
+                    assist_text = f", assist ON (ROI {assist_roi[0]}x{assist_roi[1]})"
+                else:
+                    assist_text = ", assist ON"
+            elif assist_info:
+                assist_text = f", assist {assist_info}"
             self._controls.set_detection_status(
                 f"Detection running (submit {submit_fps:0.1f} / results {result_fps:0.1f} FPS"
-                f"{age_text}, {search_text}{ds_text})"
+                f"{age_text}, {search_text}{ds_text}{assist_text})"
             )
 
     def closeEvent(self, event) -> None:  # noqa: N802

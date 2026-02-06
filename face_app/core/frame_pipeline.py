@@ -63,6 +63,11 @@ class ControlsState:
     detection_min_face_detection_confidence: float = 0.60
     detection_min_face_presence_confidence: float = 0.60
     detection_min_tracking_confidence: float = 0.60
+    detection_assist_enable: bool = True
+    detection_assist_face_detector_min_conf: float = 0.35
+    detection_assist_fps: int = 8
+    detection_assist_roi_pad: float = 0.35
+    detection_assist_small_face_area: float = 0.0
 
     tracking_enable: bool = True
     tracking_grace_ms: int = 500
@@ -142,6 +147,9 @@ class FramePipeline:
         detect_age = None
         detect_search_mode = None
         detect_effective_downscale = None
+        detect_assist_active = None
+        detect_assist_roi = None
+        detect_assist_info = None
 
         if self._detector is None:
             detect_status = "Detect: unavailable"
@@ -153,6 +161,9 @@ class FramePipeline:
             detect_age = status.get("last_result_age_ms")
             detect_search_mode = status.get("search_mode_active")
             detect_effective_downscale = status.get("effective_downscale")
+            detect_assist_active = status.get("assist_active")
+            detect_assist_roi = status.get("assist_roi_px")
+            detect_assist_info = status.get("assist_info")
             last_error = status.get("last_error")
             if last_error:
                 detect_status = f"Detect error: {last_error}"
@@ -223,6 +234,9 @@ class FramePipeline:
                 detect_status,
                 detect_search_mode,
                 detect_effective_downscale,
+                detect_assist_active,
+                detect_assist_roi,
+                detect_assist_info,
                 tracked_state,
                 tracking_status,
                 effect_names,
@@ -297,6 +311,9 @@ class FramePipeline:
         detect_status: Optional[str],
         detect_search_mode: Optional[bool],
         detect_effective_downscale: Optional[float],
+        detect_assist_active: Optional[bool],
+        detect_assist_roi: Optional[tuple[int, int]],
+        detect_assist_info: Optional[str],
         tracked_state: Optional[TrackedFaceState],
         tracking_status: Optional[str],
         effect_names: list[str],
@@ -323,6 +340,14 @@ class FramePipeline:
                 )
             else:
                 lines.append(f"Detect search: {mode_text}")
+        if detect_assist_active is not None:
+            assist_text = "ON" if detect_assist_active else "OFF"
+            if detect_assist_active and detect_assist_roi:
+                lines.append(f"Assist: {assist_text} (ROI {detect_assist_roi[0]}x{detect_assist_roi[1]})")
+            else:
+                lines.append(f"Assist: {assist_text}")
+        if detect_assist_info and not detect_assist_active:
+            lines.append(f"Assist info: {detect_assist_info}")
         if detect_status:
             lines.append(detect_status)
 

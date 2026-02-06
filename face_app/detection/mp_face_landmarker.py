@@ -68,6 +68,10 @@ class MPFaceLandmarker:
         )
         landmarker.detect_async(mp_image, timestamp_ms)
 
+    @property
+    def model_path(self) -> str:
+        return self._model_path
+
     def get_latest(self) -> Optional[Any]:
         return None
 
@@ -141,3 +145,71 @@ class MPFaceLandmarker:
             except TypeError:
                 options = self._vision.FaceLandmarkerOptions(**options_kwargs)
         return self._vision.FaceLandmarker.create_from_options(options)
+
+
+class MPFaceLandmarkerImage:
+    """MediaPipe Tasks Face Landmarker in IMAGE mode (synchronous)."""
+
+    def __init__(
+        self,
+        model_path: str,
+        max_num_faces: int = 4,
+        min_face_detection_confidence: float = 0.6,
+        min_face_presence_confidence: float = 0.6,
+        min_tracking_confidence: float = 0.6,
+    ) -> None:
+        if not Path(model_path).is_file():
+            raise RuntimeError(f"Model not found at {model_path}")
+
+        try:
+            import mediapipe as mp
+            from mediapipe.tasks import python as mp_tasks
+            from mediapipe.tasks.python import vision
+        except Exception as exc:  # pragma: no cover - optional dependency
+            raise RuntimeError("mediapipe is not installed") from exc
+
+        self._mp = mp
+        self._mp_tasks = mp_tasks
+        self._vision = vision
+
+        self._model_path = model_path
+        self._max_num_faces = max_num_faces
+        self._min_face_detection_confidence = float(min(1.0, max(0.0, min_face_detection_confidence)))
+        self._min_face_presence_confidence = float(min(1.0, max(0.0, min_face_presence_confidence)))
+        self._min_tracking_confidence = float(min(1.0, max(0.0, min_tracking_confidence)))
+
+        base_options = self._mp_tasks.BaseOptions(model_asset_path=self._model_path)
+        options_kwargs = {
+            "base_options": base_options,
+            "running_mode": self._vision.RunningMode.IMAGE,
+            "num_faces": self._max_num_faces,
+        }
+        try:
+            options = self._vision.FaceLandmarkerOptions(
+                **options_kwargs,
+                min_face_detection_confidence=self._min_face_detection_confidence,
+                min_face_presence_confidence=self._min_face_presence_confidence,
+                min_tracking_confidence=self._min_tracking_confidence,
+            )
+        except TypeError:
+            try:
+                options = self._vision.FaceLandmarkerOptions(
+                    **options_kwargs,
+                    min_face_detection_confidence=self._min_face_detection_confidence,
+                    min_tracking_confidence=self._min_tracking_confidence,
+                )
+            except TypeError:
+                options = self._vision.FaceLandmarkerOptions(**options_kwargs)
+
+        self._landmarker = self._vision.FaceLandmarker.create_from_options(options)
+
+    def detect(self, frame_rgb: np.ndarray):
+        mp_image = self._mp.Image(
+            image_format=self._mp.ImageFormat.SRGB,
+            data=frame_rgb,
+        )
+        result = self._landmarker.detect(mp_image)
+        return result.face_landmarks
+
+    def close(self) -> None:
+        self._landmarker.close()
