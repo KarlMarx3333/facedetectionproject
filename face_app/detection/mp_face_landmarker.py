@@ -101,10 +101,12 @@ class MPFaceLandmarker:
 
     def get_stats(self) -> dict:
         with self._lock:
+            pending_raw = 1 if self._pending_raw is not None else 0
             return {
                 "last_submit_ts_ms": self._last_submit_ts_ms,
                 "last_result_ts_ms": self._last_result_ts_ms,
                 "result_fps": self._result_fps,
+                "pending_raw": pending_raw,
             }
 
     def _on_result(self, result, output_image, timestamp_ms: int) -> None:  # noqa: ANN001
@@ -172,6 +174,11 @@ class MPFaceLandmarkerImage:
         self._mp_tasks = mp_tasks
         self._vision = vision
 
+        self._debug = False
+        self._dbg_last_ms = 0
+        self._dbg_every_ms = 250
+        self._dbg_counter = 0
+
         self._model_path = model_path
         self._max_num_faces = max_num_faces
         self._min_face_detection_confidence = float(min(1.0, max(0.0, min_face_detection_confidence)))
@@ -203,12 +210,29 @@ class MPFaceLandmarkerImage:
 
         self._landmarker = self._vision.FaceLandmarker.create_from_options(options)
 
+    def set_debug(self, enabled: bool) -> None:
+        self._debug = bool(enabled)
+
+    def _dbg(self, msg: str) -> None:
+        if not self._debug:
+            return
+        now_ms = int(time.time() * 1000)
+        if (now_ms - self._dbg_last_ms) < self._dbg_every_ms:
+            return
+        self._dbg_last_ms = now_ms
+        self._dbg_counter += 1
+        print(f"[DETECT][IMG][{self._dbg_counter:06d}][{now_ms}] {msg}", flush=True)
+
     def detect(self, frame_rgb: np.ndarray):
         mp_image = self._mp.Image(
             image_format=self._mp.ImageFormat.SRGB,
             data=frame_rgb,
         )
         result = self._landmarker.detect(mp_image)
+        faces = 0
+        if result and getattr(result, "face_landmarks", None):
+            faces = len(result.face_landmarks)
+        self._dbg(f"IMG detect: faces={faces}")
         return result.face_landmarks
 
     def close(self) -> None:

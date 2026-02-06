@@ -210,6 +210,9 @@ class MainWindow(QMainWindow):
         effective_downscale = status.get("effective_downscale")
         assist_active = status.get("assist_active", False)
         assist_roi = status.get("assist_roi_px")
+        assist_roi_text = status.get("assist_roi")
+        assist_fails = status.get("assist_fails")
+        assist_last_success_age_ms = status.get("assist_last_success_age_ms")
         assist_info = status.get("assist_info")
 
         if not snapshot.detection_enable:
@@ -230,13 +233,26 @@ class MainWindow(QMainWindow):
                 else ""
             )
             assist_text = ""
-            if assist_active:
-                if isinstance(assist_roi, (tuple, list)) and len(assist_roi) == 2:
-                    assist_text = f", assist ON (ROI {assist_roi[0]}x{assist_roi[1]})"
+            assist_parts = []
+            roi_text = None
+            if isinstance(assist_roi_text, str) and assist_roi_text:
+                roi_text = assist_roi_text
+            elif isinstance(assist_roi, (tuple, list)) and len(assist_roi) == 2:
+                roi_text = f"{assist_roi[0]}x{assist_roi[1]}"
+            if roi_text:
+                assist_parts.append(f"ROI {roi_text}")
+            if isinstance(assist_fails, int):
+                assist_parts.append(f"fail {assist_fails}")
+            if isinstance(assist_last_success_age_ms, int):
+                assist_parts.append(f"last {assist_last_success_age_ms} ms")
+            if assist_info:
+                assist_parts.append(assist_info)
+            if assist_active or assist_parts:
+                state_text = "ON" if assist_active else "OFF"
+                if assist_parts:
+                    assist_text = f", assist {state_text} ({', '.join(assist_parts)})"
                 else:
-                    assist_text = ", assist ON"
-            elif assist_info:
-                assist_text = f", assist {assist_info}"
+                    assist_text = f", assist {state_text}"
             self._controls.set_detection_status(
                 f"Detection running (submit {submit_fps:0.1f} / results {result_fps:0.1f} FPS"
                 f"{age_text}, {search_text}{ds_text}{assist_text})"

@@ -135,11 +135,12 @@ def build_eyes_poly(
         return max(abs((p[0] - mid[0]) * vx + (p[1] - mid[1]) * vy) for p in points)
 
     height = 2.0 * max(proj_height(left_pts), proj_height(right_pts))
+    height *= 1.15  # start slightly taller for brows/upper lid
     interocular = dist
     width = interocular * 1.6  # widen to cover both eyes and brows
 
     pad_x = pad * width
-    pad_y = pad * height
+    pad_y = pad * height * 1.6  # emphasize vertical padding
     width += pad_x * 2.0
     height += pad_y * 2.0
 

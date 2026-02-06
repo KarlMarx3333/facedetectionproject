@@ -8,10 +8,14 @@ $root = (Get-Location).ProviderPath.TrimEnd('\','/')
 $excludeDirs  = @(".venv","venv","__pycache__", ".git",".mypy_cache",".pytest_cache",".ruff_cache","node_modules","dist","build")
 $includeExts  = @("*.py","*.md","*.txt","*.qss","*.html","*.css","*.js","*.json","*.yml","*.yaml","*.toml","*.ini","*.cfg")
 
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-$fs  = [System.IO.File]::Open($dest, [System.IO.FileMode]::Create, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-$zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+if (-not ("System.IO.Compression.ZipArchiveMode" -as [type])) {
+    throw "System.IO.Compression.ZipArchiveMode not available. Update to Windows PowerShell 5.1+ or PowerShell 7+, or install .NET 4.5+."
+}
+
+$zip = [System.IO.Compression.ZipFile]::Open($dest, [System.IO.Compression.ZipArchiveMode]::Create)
 
 try {
     $files =
@@ -48,8 +52,7 @@ try {
     }
 }
 finally {
-    $zip.Dispose()
-    $fs.Dispose()
+    if ($zip) { $zip.Dispose() }
 }
 
 Write-Host "Wrote $dest"

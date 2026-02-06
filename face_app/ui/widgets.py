@@ -337,6 +337,18 @@ class ControlsWidget(QWidget):
             lambda value: self._set_attr("detection_min_tracking_confidence", float(value))
         )
 
+        debug_console = QCheckBox("Console Debug")
+        debug_console.setChecked(self._state.detection_debug_console)
+        debug_console.toggled.connect(
+            lambda value: self._set_attr("detection_debug_console", bool(value))
+        )
+
+        debug_to_file = QCheckBox("Debug to File")
+        debug_to_file.setChecked(self._state.detection_debug_to_file)
+        debug_to_file.toggled.connect(
+            lambda value: self._set_attr("detection_debug_to_file", bool(value))
+        )
+
         freeze = QCheckBox("Freeze Detection")
         freeze.setChecked(self._state.debug_freeze_detection)
         freeze.toggled.connect(lambda value: self._set_attr("debug_freeze_detection", bool(value)))
@@ -361,6 +373,8 @@ class ControlsWidget(QWidget):
         layout.addRow("Min Detect", min_detect)
         layout.addRow("Min Presence", min_presence)
         layout.addRow("Min Track", min_tracking)
+        layout.addRow("", debug_console)
+        layout.addRow("", debug_to_file)
         layout.addRow("", freeze)
         layout.addRow("", restart_button)
         layout.addRow("Status", self._detection_status_label)

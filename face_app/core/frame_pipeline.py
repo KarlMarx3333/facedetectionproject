@@ -68,6 +68,8 @@ class ControlsState:
     detection_assist_fps: int = 8
     detection_assist_roi_pad: float = 0.35
     detection_assist_small_face_area: float = 0.0
+    detection_debug_console: bool = False
+    detection_debug_to_file: bool = False
 
     tracking_enable: bool = True
     tracking_grace_ms: int = 500
@@ -149,6 +151,8 @@ class FramePipeline:
         detect_effective_downscale = None
         detect_assist_active = None
         detect_assist_roi = None
+        detect_assist_fails = None
+        detect_assist_last_success_age_ms = None
         detect_assist_info = None
 
         if self._detector is None:
@@ -163,6 +167,8 @@ class FramePipeline:
             detect_effective_downscale = status.get("effective_downscale")
             detect_assist_active = status.get("assist_active")
             detect_assist_roi = status.get("assist_roi_px")
+            detect_assist_fails = status.get("assist_fails")
+            detect_assist_last_success_age_ms = status.get("assist_last_success_age_ms")
             detect_assist_info = status.get("assist_info")
             last_error = status.get("last_error")
             if last_error:
@@ -236,6 +242,8 @@ class FramePipeline:
                 detect_effective_downscale,
                 detect_assist_active,
                 detect_assist_roi,
+                detect_assist_fails,
+                detect_assist_last_success_age_ms,
                 detect_assist_info,
                 tracked_state,
                 tracking_status,
@@ -313,6 +321,8 @@ class FramePipeline:
         detect_effective_downscale: Optional[float],
         detect_assist_active: Optional[bool],
         detect_assist_roi: Optional[tuple[int, int]],
+        detect_assist_fails: Optional[int],
+        detect_assist_last_success_age_ms: Optional[int],
         detect_assist_info: Optional[str],
         tracked_state: Optional[TrackedFaceState],
         tracking_status: Optional[str],
@@ -342,12 +352,19 @@ class FramePipeline:
                 lines.append(f"Detect search: {mode_text}")
         if detect_assist_active is not None:
             assist_text = "ON" if detect_assist_active else "OFF"
-            if detect_assist_active and detect_assist_roi:
-                lines.append(f"Assist: {assist_text} (ROI {detect_assist_roi[0]}x{detect_assist_roi[1]})")
+            assist_parts = []
+            if detect_assist_roi:
+                assist_parts.append(f"ROI {detect_assist_roi[0]}x{detect_assist_roi[1]}")
+            if isinstance(detect_assist_fails, int):
+                assist_parts.append(f"fail {detect_assist_fails}")
+            if isinstance(detect_assist_last_success_age_ms, int):
+                assist_parts.append(f"last {detect_assist_last_success_age_ms} ms")
+            if detect_assist_info:
+                assist_parts.append(detect_assist_info)
+            if assist_parts:
+                lines.append(f"Assist: {assist_text} ({', '.join(assist_parts)})")
             else:
                 lines.append(f"Assist: {assist_text}")
-        if detect_assist_info and not detect_assist_active:
-            lines.append(f"Assist info: {detect_assist_info}")
         if detect_status:
             lines.append(detect_status)
 
