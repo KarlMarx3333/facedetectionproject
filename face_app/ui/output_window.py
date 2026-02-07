@@ -22,6 +22,7 @@ class OutputWindow(QMainWindow):
         self._label.setStyleSheet("background-color: black;")
         self._label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self._frame_size: Optional[tuple[int, int]] = None
+        self._frame_ref: Optional[np.ndarray] = None
 
         container = QWidget(self)
         layout = QVBoxLayout(container)
@@ -33,10 +34,10 @@ class OutputWindow(QMainWindow):
         if frame_bgr is None:
             return
 
-        frame_bgr = np.ascontiguousarray(frame_bgr)
-        rgb = np.ascontiguousarray(frame_bgr[:, :, ::-1])
-        height, width = rgb.shape[:2]
-        bytes_per_line = rgb.strides[0]
+        if not frame_bgr.flags["C_CONTIGUOUS"]:
+            frame_bgr = np.ascontiguousarray(frame_bgr)
+        height, width = frame_bgr.shape[:2]
+        bytes_per_line = frame_bgr.strides[0]
 
         if self._frame_size != (width, height):
             self._frame_size = (width, height)
@@ -44,7 +45,16 @@ class OutputWindow(QMainWindow):
             self.setFixedSize(width, height)
             self._clamp_to_screen()
 
-        image = QImage(rgb.data, width, height, bytes_per_line, QImage.Format_RGB888).copy()
+        fmt_bgr = getattr(QImage, "Format_BGR888", None)
+        if fmt_bgr is not None:
+            self._frame_ref = frame_bgr
+            image = QImage(self._frame_ref.data, width, height, bytes_per_line, fmt_bgr)
+        else:
+            rgb = frame_bgr[:, :, ::-1]
+            if not rgb.flags["C_CONTIGUOUS"]:
+                rgb = np.ascontiguousarray(rgb)
+            self._frame_ref = rgb
+            image = QImage(self._frame_ref.data, width, height, self._frame_ref.strides[0], QImage.Format_RGB888)
         pixmap = QPixmap.fromImage(image)
         self._label.setPixmap(pixmap)
 

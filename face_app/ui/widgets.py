@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -35,6 +36,8 @@ class PreviewWidget(QWidget):
         self._label.setAlignment(Qt.AlignCenter)
         self._label.setStyleSheet("background-color: black;")
         self._label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._label.setScaledContents(True)
+        self._frame_ref: Optional[np.ndarray] = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -44,19 +47,23 @@ class PreviewWidget(QWidget):
         if frame_bgr is None:
             frame_bgr = np.zeros((360, 640, 3), dtype=np.uint8)
 
-        frame_bgr = np.ascontiguousarray(frame_bgr)
-        rgb = np.ascontiguousarray(frame_bgr[:, :, ::-1])
-        height, width = rgb.shape[:2]
-        bytes_per_line = rgb.strides[0]
+        if not frame_bgr.flags["C_CONTIGUOUS"]:
+            frame_bgr = np.ascontiguousarray(frame_bgr)
+        height, width = frame_bgr.shape[:2]
+        bytes_per_line = frame_bgr.strides[0]
 
-        image = QImage(rgb.data, width, height, bytes_per_line, QImage.Format_RGB888).copy()
+        fmt_bgr = getattr(QImage, "Format_BGR888", None)
+        if fmt_bgr is not None:
+            self._frame_ref = frame_bgr
+            image = QImage(self._frame_ref.data, width, height, bytes_per_line, fmt_bgr)
+        else:
+            rgb = frame_bgr[:, :, ::-1]
+            if not rgb.flags["C_CONTIGUOUS"]:
+                rgb = np.ascontiguousarray(rgb)
+            self._frame_ref = rgb
+            image = QImage(self._frame_ref.data, width, height, self._frame_ref.strides[0], QImage.Format_RGB888)
 
-        pixmap = QPixmap.fromImage(image)
-        target_size = self._label.size()
-        if target_size.width() > 0 and target_size.height() > 0:
-            pixmap = pixmap.scaled(target_size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-
-        self._label.setPixmap(pixmap)
+        self._label.setPixmap(QPixmap.fromImage(image))
 
 class ControlsWidget(QWidget):
     """Control panel with camera inputs and detection settings."""
@@ -657,63 +664,84 @@ class ControlsWidget(QWidget):
 
     def _build_debug_group(self) -> QGroupBox:
         group = QGroupBox("Debug")
-        layout = QFormLayout(group)
+        layout = QVBoxLayout(group)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
 
-        show_fps = QCheckBox("Show FPS")
-        show_fps.setChecked(self._state.debug_show_fps)
-        show_fps.toggled.connect(lambda value: self._set_attr("debug_show_fps", bool(value)))
+        grid_container = QWidget(group)
+        grid = QGridLayout(grid_container)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(4)
 
-        show_overlay = QCheckBox("Show Overlay")
-        show_overlay.setChecked(self._state.debug_show_overlay)
-        show_overlay.toggled.connect(lambda value: self._set_attr("debug_show_overlay", bool(value)))
+        columns = [
+            ("Overlay", "Master overlay enable"),
+            ("Text", "On-screen log text"),
+            ("LM", "Landmarks"),
+            ("BBox", "Face bounding boxes"),
+            ("Trk", "Tracked face state"),
+            ("Reg", "Eye/Mouth regions"),
+            ("Crop", "Autoframe crop"),
+            ("DZ", "Autoframe deadzone"),
+            ("Tgt", "Autoframe target"),
+            ("Censor", "Censor rectangles"),
+        ]
 
-        show_landmarks = QCheckBox("Show Landmarks")
-        show_landmarks.setChecked(self._state.debug_show_landmarks)
-        show_landmarks.toggled.connect(lambda value: self._set_attr("debug_show_landmarks", bool(value)))
+        row_label_header = QLabel("")
+        grid.addWidget(row_label_header, 0, 0)
+        for col, (title, tip) in enumerate(columns, start=1):
+            header = QLabel(title)
+            header.setAlignment(Qt.AlignCenter)
+            header.setToolTip(tip)
+            grid.addWidget(header, 0, col)
 
-        show_bbox = QCheckBox("Show BBox")
-        show_bbox.setChecked(self._state.debug_show_bbox)
-        show_bbox.toggled.connect(lambda value: self._set_attr("debug_show_bbox", bool(value)))
+        def make_toggle(attr: str, tip: str) -> QCheckBox:
+            box = QCheckBox("")
+            box.setChecked(bool(getattr(self._state, attr)))
+            box.setToolTip(tip)
+            box.toggled.connect(lambda value, name=attr: self._set_attr(name, bool(value)))
+            return box
 
-        show_tracked = QCheckBox("Show Tracked")
-        show_tracked.setChecked(self._state.debug_show_tracked)
-        show_tracked.toggled.connect(lambda value: self._set_attr("debug_show_tracked", bool(value)))
+        preview_row = QLabel("Preview")
+        grid.addWidget(preview_row, 1, 0)
+        preview_attrs = [
+            "debug_show_overlay",
+            "debug_show_text",
+            "debug_show_landmarks",
+            "debug_show_bbox",
+            "debug_show_tracked",
+            "debug_show_regions",
+            "debug_show_crop",
+            "debug_show_deadzone",
+            "debug_show_target",
+            "debug_show_censor_rect",
+        ]
+        for col, attr in enumerate(preview_attrs, start=1):
+            grid.addWidget(make_toggle(attr, f"Preview: {columns[col - 1][1]}"), 1, col)
 
-        show_regions = QCheckBox("Show Eye/Mouth")
-        show_regions.setChecked(self._state.debug_show_regions)
-        show_regions.toggled.connect(lambda value: self._set_attr("debug_show_regions", bool(value)))
-
-        show_censor = QCheckBox("Show Censor Rect")
-        show_censor.setChecked(self._state.debug_show_censor_rect)
-        show_censor.toggled.connect(lambda value: self._set_attr("debug_show_censor_rect", bool(value)))
-
-        show_crop = QCheckBox("Show Crop")
-        show_crop.setChecked(self._state.debug_show_crop)
-        show_crop.toggled.connect(lambda value: self._set_attr("debug_show_crop", bool(value)))
-
-        show_deadzone = QCheckBox("Show Deadzone")
-        show_deadzone.setChecked(self._state.debug_show_deadzone)
-        show_deadzone.toggled.connect(lambda value: self._set_attr("debug_show_deadzone", bool(value)))
-
-        show_target = QCheckBox("Show Target")
-        show_target.setChecked(self._state.debug_show_target)
-        show_target.toggled.connect(lambda value: self._set_attr("debug_show_target", bool(value)))
+        output_row = QLabel("Output")
+        grid.addWidget(output_row, 2, 0)
+        output_attrs = [
+            "debug_output_show_overlay",
+            "debug_output_show_text",
+            "debug_output_show_landmarks",
+            "debug_output_show_bbox",
+            "debug_output_show_tracked",
+            "debug_output_show_regions",
+            "debug_output_show_crop",
+            "debug_output_show_deadzone",
+            "debug_output_show_target",
+            "debug_output_show_censor_rect",
+        ]
+        for col, attr in enumerate(output_attrs, start=1):
+            grid.addWidget(make_toggle(attr, f"Output: {columns[col - 1][1]}"), 2, col)
 
         output_button = QPushButton("Output Window")
         output_button.setToolTip("Show/Hide clean program output window for OBS capture")
         output_button.clicked.connect(self._handle_toggle_output_window)
 
-        layout.addRow("", show_fps)
-        layout.addRow("", show_overlay)
-        layout.addRow("", show_landmarks)
-        layout.addRow("", show_bbox)
-        layout.addRow("", show_tracked)
-        layout.addRow("", show_regions)
-        layout.addRow("", show_censor)
-        layout.addRow("", show_crop)
-        layout.addRow("", show_deadzone)
-        layout.addRow("", show_target)
-        layout.addRow("", output_button)
-        layout.addRow("", self._ui_fps_label)
+        layout.addWidget(grid_container)
+        layout.addWidget(output_button)
+        layout.addWidget(self._ui_fps_label)
 
         return group

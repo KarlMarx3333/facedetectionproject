@@ -85,7 +85,7 @@ class ControlsState:
     tracking_outlier_center_jump: float = 0.22
     tracking_outlier_area_ratio: float = 2.2
 
-    debug_show_fps: bool = True
+    debug_show_text: bool = True
     debug_show_overlay: bool = True
     debug_show_landmarks: bool = False
     debug_show_bbox: bool = False
@@ -96,6 +96,30 @@ class ControlsState:
     debug_show_deadzone: bool = True
     debug_show_target: bool = False
     debug_show_censor_rect: bool = False
+
+    debug_output_show_overlay: bool = False
+    debug_output_show_text: bool = False
+    debug_output_show_landmarks: bool = False
+    debug_output_show_bbox: bool = False
+    debug_output_show_tracked: bool = False
+    debug_output_show_regions: bool = False
+    debug_output_show_crop: bool = False
+    debug_output_show_deadzone: bool = False
+    debug_output_show_target: bool = False
+    debug_output_show_censor_rect: bool = False
+
+
+@dataclass(frozen=True)
+class OverlayFlags:
+    show_text: bool
+    show_landmarks: bool
+    show_bbox: bool
+    show_tracked: bool
+    show_regions: bool
+    show_crop: bool
+    show_deadzone: bool
+    show_target: bool
+    show_censor_rect: bool
 
 
 class FramePipeline:
@@ -225,10 +249,22 @@ class FramePipeline:
 
         packet = EffectChain(active_effects).apply(packet, ctx, state, controls)
 
-        output_bgr = packet.frame_bgr
-        preview_bgr = output_bgr
+        base_bgr = packet.frame_bgr
+
+        preview_bgr = base_bgr
         if controls.debug_show_overlay:
-            preview_bgr = output_bgr.copy()
+            preview_bgr = base_bgr.copy()
+            preview_flags = OverlayFlags(
+                show_text=controls.debug_show_text,
+                show_landmarks=controls.debug_show_landmarks,
+                show_bbox=controls.debug_show_bbox,
+                show_tracked=controls.debug_show_tracked,
+                show_regions=controls.debug_show_regions,
+                show_crop=controls.debug_show_crop,
+                show_deadzone=controls.debug_show_deadzone,
+                show_target=controls.debug_show_target,
+                show_censor_rect=controls.debug_show_censor_rect,
+            )
             self._draw_overlay(
                 preview_bgr,
                 controls,
@@ -249,6 +285,45 @@ class FramePipeline:
                 tracking_status,
                 effect_names,
                 state,
+                preview_flags,
+                packet.transform,
+            )
+
+        output_bgr = base_bgr
+        if controls.debug_output_show_overlay:
+            output_bgr = base_bgr.copy()
+            output_flags = OverlayFlags(
+                show_text=controls.debug_output_show_text,
+                show_landmarks=controls.debug_output_show_landmarks,
+                show_bbox=controls.debug_output_show_bbox,
+                show_tracked=controls.debug_output_show_tracked,
+                show_regions=controls.debug_output_show_regions,
+                show_crop=controls.debug_output_show_crop,
+                show_deadzone=controls.debug_output_show_deadzone,
+                show_target=controls.debug_output_show_target,
+                show_censor_rect=controls.debug_output_show_censor_rect,
+            )
+            self._draw_overlay(
+                output_bgr,
+                controls,
+                pipeline_fps,
+                detection_frame,
+                detect_submit_fps,
+                detect_result_fps,
+                detect_age,
+                detect_status,
+                detect_search_mode,
+                detect_effective_downscale,
+                detect_assist_active,
+                detect_assist_roi,
+                detect_assist_fails,
+                detect_assist_last_success_age_ms,
+                detect_assist_info,
+                tracked_state,
+                tracking_status,
+                effect_names,
+                state,
+                output_flags,
                 packet.transform,
             )
 
@@ -328,97 +403,101 @@ class FramePipeline:
         tracking_status: Optional[str],
         effect_names: list[str],
         state: PipelineState,
+        flags: OverlayFlags,
         transform,
     ) -> None:
-        height, width = frame.shape[:2]
-
-        lines = [
-            "Stage 6: Autoframe",
-            f"Pipeline FPS: {pipeline_fps:0.1f}",
-        ]
-        if detect_submit_fps is not None or detect_result_fps is not None:
-            submit_text = f"{detect_submit_fps:0.1f}" if detect_submit_fps is not None else "--"
-            result_text = f"{detect_result_fps:0.1f}" if detect_result_fps is not None else "--"
-            lines.append(f"Detect FPS: submit {submit_text} / result {result_text}")
-        if detect_age is not None:
-            lines.append(f"Detect age: {detect_age} ms")
-        if detect_search_mode is not None:
-            mode_text = "ON" if detect_search_mode else "OFF"
-            if detect_effective_downscale is not None:
-                lines.append(
-                    f"Detect search: {mode_text} (scale {float(detect_effective_downscale):0.2f}x)"
-                )
-            else:
-                lines.append(f"Detect search: {mode_text}")
-        if detect_assist_active is not None:
-            assist_text = "ON" if detect_assist_active else "OFF"
-            assist_parts = []
-            if detect_assist_roi:
-                assist_parts.append(f"ROI {detect_assist_roi[0]}x{detect_assist_roi[1]}")
-            if isinstance(detect_assist_fails, int):
-                assist_parts.append(f"fail {detect_assist_fails}")
-            if isinstance(detect_assist_last_success_age_ms, int):
-                assist_parts.append(f"last {detect_assist_last_success_age_ms} ms")
-            if detect_assist_info:
-                assist_parts.append(detect_assist_info)
-            if assist_parts:
-                lines.append(f"Assist: {assist_text} ({', '.join(assist_parts)})")
-            else:
-                lines.append(f"Assist: {assist_text}")
-        if detect_status:
-            lines.append(detect_status)
-
-        if tracking_status:
-            lines.append(tracking_status)
-        if tracked_state and tracked_state.valid:
-            lines.append(f"Track age: {tracked_state.age_ms} ms")
-            lines.append(f"Track face: {tracked_state.face_index}")
-
-        if effect_names:
-            lines.append(f"FX: {', '.join(effect_names)}")
-        else:
-            lines.append("FX: (none)")
-        if controls.autoframe_enable:
-            z_set = float(getattr(controls, "autoframe_zoom", 1.0))
-            z_act = state.notes.get("autoframe_zoom_actual")
-            crop_px = state.notes.get("autoframe_crop_px")
-            smart_text = ", Smart Zoom" if bool(getattr(controls, "autoframe_smart_zoom_enable", False)) else ""
-            if isinstance(crop_px, tuple) and len(crop_px) == 2:
-                cw, ch = crop_px
-                if isinstance(z_act, (int, float)):
+        if flags.show_text:
+            lines = [
+                "Stage 6: Autoframe",
+                f"Pipeline FPS: {pipeline_fps:0.1f}",
+            ]
+            if detect_submit_fps is not None or detect_result_fps is not None:
+                submit_text = f"{detect_submit_fps:0.1f}" if detect_submit_fps is not None else "--"
+                result_text = f"{detect_result_fps:0.1f}" if detect_result_fps is not None else "--"
+                lines.append(f"Detect FPS: submit {submit_text} / result {result_text}")
+            if detect_age is not None:
+                lines.append(f"Detect age: {detect_age} ms")
+            if detect_search_mode is not None:
+                mode_text = "ON" if detect_search_mode else "OFF"
+                if detect_effective_downscale is not None:
                     lines.append(
-                        f"Autoframe: ON (Zoom set {z_set:0.2f}, actual {float(z_act):0.2f}, crop {cw}x{ch}{smart_text})"
+                        f"Detect search: {mode_text} (scale {float(detect_effective_downscale):0.2f}x)"
                     )
                 else:
-                    lines.append(f"Autoframe: ON (Zoom set {z_set:0.2f}, crop {cw}x{ch}{smart_text})")
+                    lines.append(f"Detect search: {mode_text}")
+            if detect_assist_active is not None:
+                assist_text = "ON" if detect_assist_active else "OFF"
+                assist_parts = []
+                if detect_assist_roi:
+                    assist_parts.append(f"ROI {detect_assist_roi[0]}x{detect_assist_roi[1]}")
+                if isinstance(detect_assist_fails, int):
+                    assist_parts.append(f"fail {detect_assist_fails}")
+                if isinstance(detect_assist_last_success_age_ms, int):
+                    assist_parts.append(f"last {detect_assist_last_success_age_ms} ms")
+                if detect_assist_info:
+                    assist_parts.append(detect_assist_info)
+                if assist_parts:
+                    lines.append(f"Assist: {assist_text} ({', '.join(assist_parts)})")
+                else:
+                    lines.append(f"Assist: {assist_text}")
+            if detect_status:
+                lines.append(detect_status)
+
+            if tracking_status:
+                lines.append(tracking_status)
+            if tracked_state and tracked_state.valid:
+                lines.append(f"Track age: {tracked_state.age_ms} ms")
+                lines.append(f"Track face: {tracked_state.face_index}")
+
+            if effect_names:
+                lines.append(f"FX: {', '.join(effect_names)}")
             else:
-                lines.append(f"Autoframe: ON (Zoom set {z_set:0.2f}{smart_text})")
-        else:
-            lines.append("Autoframe: OFF")
+                lines.append("FX: (none)")
+            if controls.autoframe_enable:
+                z_set = float(getattr(controls, "autoframe_zoom", 1.0))
+                z_act = state.notes.get("autoframe_zoom_actual")
+                crop_px = state.notes.get("autoframe_crop_px")
+                smart_text = (
+                    ", Smart Zoom" if bool(getattr(controls, "autoframe_smart_zoom_enable", False)) else ""
+                )
+                if isinstance(crop_px, tuple) and len(crop_px) == 2:
+                    cw, ch = crop_px
+                    if isinstance(z_act, (int, float)):
+                        lines.append(
+                            f"Autoframe: ON (Zoom set {z_set:0.2f}, actual {float(z_act):0.2f}, crop {cw}x{ch}{smart_text})"
+                        )
+                    else:
+                        lines.append(
+                            f"Autoframe: ON (Zoom set {z_set:0.2f}, crop {cw}x{ch}{smart_text})"
+                        )
+                else:
+                    lines.append(f"Autoframe: ON (Zoom set {z_set:0.2f}{smart_text})")
+            else:
+                lines.append("Autoframe: OFF")
 
-        if controls.censor_enable:
-            lines.append(
-                f"Censor: {controls.censor_mode} {controls.censor_method} {controls.censor_shape} "
-                f"(strength {controls.censor_strength:0.1f}, pad {controls.censor_padding:0.2f})"
-            )
+            if controls.censor_enable:
+                lines.append(
+                    f"Censor: {controls.censor_mode} {controls.censor_method} {controls.censor_shape} "
+                    f"(strength {controls.censor_strength:0.1f}, pad {controls.censor_padding:0.2f})"
+                )
 
-        y = 28
-        for line in lines:
-            cv2.putText(
-                frame,
-                line,
-                (20, y),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (255, 255, 255),
-                1,
-                cv2.LINE_AA,
-            )
-            y += 22
+            y = 28
+            for line in lines:
+                cv2.putText(
+                    frame,
+                    line,
+                    (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (255, 255, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+                y += 22
 
         if detection_frame is not None:
             for face_index, face in enumerate(detection_frame.faces):
-                if controls.debug_show_bbox:
+                if flags.show_bbox:
                     rect = _map_norm_rect_to_output_px(face.bbox_norm, transform)
                     if rect is not None:
                         x0, y0, x1, y1 = rect
@@ -434,7 +513,7 @@ class FramePipeline:
                             cv2.LINE_AA,
                         )
 
-                if controls.debug_show_landmarks:
+                if flags.show_landmarks:
                     for lx, ly in face.landmarks_2d:
                         pt = _map_norm_point_to_output_px(lx, ly, transform)
                         if pt is None:
@@ -443,7 +522,7 @@ class FramePipeline:
                         cv2.circle(frame, (px, py), 1, (0, 255, 0), -1)
 
         if tracked_state and tracked_state.valid:
-            if controls.debug_show_tracked:
+            if flags.show_tracked:
                 color = (0, 200, 255) if tracked_state.stale else (255, 0, 255)
                 rect = _map_norm_rect_to_output_px(tracked_state.bbox_norm, transform)
                 if rect is not None:
@@ -458,7 +537,7 @@ class FramePipeline:
                     cx, cy = center
                     cv2.circle(frame, (cx, cy), 4, color, 2)
 
-            if controls.debug_show_regions:
+            if flags.show_regions:
                 left = _map_norm_rect_to_output_px(tracked_state.left_eye_rect_norm, transform)
                 right = _map_norm_rect_to_output_px(tracked_state.right_eye_rect_norm, transform)
                 mouth = _map_norm_rect_to_output_px(tracked_state.mouth_rect_norm, transform)
@@ -471,14 +550,14 @@ class FramePipeline:
 
         if controls.autoframe_enable:
             target_norm = state.notes.get("autoframe_target_norm")
-            if target_norm and controls.debug_show_target:
+            if target_norm and flags.show_target:
                 pt = _map_norm_point_to_output_px(target_norm[0], target_norm[1], transform)
                 if pt is not None:
                     tx, ty = pt
                     cv2.circle(frame, (tx, ty), 6, (255, 255, 0), 2)
 
             crop_norm = state.notes.get("autoframe_crop_norm")
-            if crop_norm and controls.debug_show_crop:
+            if crop_norm and flags.show_crop:
                 if transform.crop_rect_px is None:
                     rect = _map_norm_rect_to_output_px(crop_norm, transform)
                     if rect is not None:
@@ -486,13 +565,13 @@ class FramePipeline:
                         cv2.rectangle(frame, (x0, y0), (x1, y1), (255, 200, 0), 1)
 
             dz_norm = state.notes.get("autoframe_deadzone_norm")
-            if dz_norm and controls.debug_show_deadzone:
+            if dz_norm and flags.show_deadzone:
                 rect = _map_norm_rect_to_output_px(dz_norm, transform)
                 if rect is not None:
                     x0, y0, x1, y1 = rect
                     cv2.rectangle(frame, (x0, y0), (x1, y1), (255, 255, 0), 1)
 
-        if controls.debug_show_censor_rect:
+        if flags.show_censor_rect:
             _draw_censor_rects(frame, state)
 
 

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-DEFAULT_MAX_DT = 0.05
+DEFAULT_MAX_DT = 0.25
 
 
 def monotonic_time() -> float:
