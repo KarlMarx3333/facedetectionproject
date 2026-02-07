@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QWidget
 
 from ..core.capture import CaptureService
@@ -19,6 +19,7 @@ from .widgets import ControlsWidget, PreviewWidget
 
 class MainWindow(QMainWindow):
     """Primary application window."""
+    _frame_ready = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -62,12 +63,15 @@ class MainWindow(QMainWindow):
         self._latest_result = None
         self._latest_result_seq = 0
         self._presented_result_seq = 0
+        self._present_pending = False
+        self._preview_enabled = True
 
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.PreciseTimer)
-        self._timer.setInterval(8)
+        self._timer.setInterval(100)
         self._timer.timeout.connect(self._on_tick)
         self._timer.start()
+        self._frame_ready.connect(self._present_latest_result, Qt.QueuedConnection)
         self._start_render_loop()
 
         self.start_camera_from_controls(self._controls.get_controls_snapshot())
@@ -172,13 +176,19 @@ class MainWindow(QMainWindow):
         self._pipeline.set_detector(None)
 
     def _on_tick(self) -> None:
+        preview_enabled = self.isVisible() and self.isActiveWindow()
+        with self._render_lock:
+            self._preview_enabled = preview_enabled
+        self._sync_capture_status()
+        self._sync_detection_status()
+
+    def _present_latest_result(self) -> None:
         with self._render_lock:
             result = self._latest_result
             result_seq = self._latest_result_seq
+            self._present_pending = False
 
         if result is None or result_seq == self._presented_result_seq:
-            self._sync_capture_status()
-            self._sync_detection_status()
             return
 
         self._presented_result_seq = result_seq
@@ -194,9 +204,6 @@ class MainWindow(QMainWindow):
         self._controls.set_ui_fps(fps)
         if self._output_window is not None and self._output_window.isVisible():
             self._output_window.set_frame(result.output_bgr)
-
-        self._sync_capture_status()
-        self._sync_detection_status()
 
     def _sync_capture_status(self) -> None:
         running = self._capture.is_running()
@@ -352,10 +359,18 @@ class MainWindow(QMainWindow):
                 and steps < self._max_steps_per_event
                 and not self._render_stop.is_set()
             ):
-                result = self._pipeline.tick(self._tick_dt)
+                with self._render_lock:
+                    preview_enabled = self._preview_enabled
+                result = self._pipeline.tick(self._tick_dt, preview_enabled=preview_enabled)
+                should_emit = False
                 with self._render_lock:
                     self._latest_result = result
                     self._latest_result_seq += 1
+                    if not self._present_pending:
+                        self._present_pending = True
+                        should_emit = True
+                if should_emit:
+                    self._frame_ready.emit()
                 accum -= self._tick_dt
                 steps += 1
 

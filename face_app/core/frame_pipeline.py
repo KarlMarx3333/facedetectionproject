@@ -146,7 +146,7 @@ class FramePipeline:
     def set_detector(self, detector: Optional[DetectorWorker]) -> None:
         self._detector = detector
 
-    def tick(self, dt: float) -> RenderResult:
+    def tick(self, dt: float, preview_enabled: bool = True) -> RenderResult:
         self._frame_index += 1
         controls = self._get_controls_snapshot()
         pipeline_fps = self._fps.update(dt)
@@ -252,7 +252,7 @@ class FramePipeline:
         base_bgr = packet.frame_bgr
 
         preview_bgr = base_bgr
-        if controls.debug_show_overlay:
+        if preview_enabled and controls.debug_show_overlay:
             preview_bgr = base_bgr.copy()
             preview_flags = OverlayFlags(
                 show_text=controls.debug_show_text,
