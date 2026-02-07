@@ -44,6 +44,7 @@ class DetectorWorker:
         self._last_result_wall: Optional[float] = None
         self._last_result_ts_ms = 0
         self._last_face_ts_ms = 0
+        self._last_live_face_ts_ms = 0
         self._latest_detection: Optional[DetectionFrame] = None
         self._search_mode_active = False
         self._effective_downscale = 1.0
@@ -52,6 +53,8 @@ class DetectorWorker:
         self._assist_roi_px: Optional[tuple[int, int, int, int]] = None
         self._assist_fail_count = 0
         self._assist_last_success_ms = 0
+        self._assist_last_trigger_ms = 0
+        self._assist_active_search = False
         self._assist_last_bbox_norm: Optional[tuple[float, float, float, float]] = None
         self._assist_roi_pad_dynamic = 0.0
         self._assist_last_detector_run_ms = 0
@@ -65,7 +68,8 @@ class DetectorWorker:
         self._dbg_last_print_ms = 0
         self._dbg_every_ms = 250
         self._dbg_event_counter = 0
-        self._dbg_prev_assist_active: Optional[bool] = None
+        self._dbg_prev_branch: Optional[str] = None
+        self._dbg_last_sched_ms = 0
         self._dbg_console_enabled = False
         self._dbg_file_enabled = False
         self._dbg_init_logged = False
@@ -79,11 +83,14 @@ class DetectorWorker:
         with self._lock:
             self._last_result_ts_ms = 0
             self._last_face_ts_ms = 0
+            self._last_live_face_ts_ms = 0
             self._last_error = ""
             self._assist_last_face_area = 0.0
             self._assist_roi_px = None
             self._assist_fail_count = 0
             self._assist_last_success_ms = 0
+            self._assist_last_trigger_ms = 0
+            self._assist_active_search = False
             self._assist_last_bbox_norm = None
             self._assist_roi_pad_dynamic = 0.0
             self._assist_last_detector_run_ms = 0
@@ -92,7 +99,8 @@ class DetectorWorker:
             self._assist_disabled = False
             self._dbg_last_print_ms = 0
             self._dbg_event_counter = 0
-            self._dbg_prev_assist_active = None
+            self._dbg_prev_branch = None
+            self._dbg_last_sched_ms = 0
             self._dbg_console_enabled = False
             self._dbg_file_enabled = False
             self._dbg_init_logged = False
@@ -108,6 +116,10 @@ class DetectorWorker:
                 self._set_error("Detector thread did not stop cleanly.")
         self._thread = None
         self._set_running(False)
+        with self._lock:
+            self._assist_active = False
+            self._assist_active_search = False
+            self._last_live_face_ts_ms = 0
         if self._assist_face_detector is not None:
             try:
                 self._assist_face_detector.close()
@@ -136,6 +148,7 @@ class DetectorWorker:
             search_mode = self._search_mode_active
             effective_downscale = self._effective_downscale
             assist_active = self._assist_active
+            assist_active_search = self._assist_active_search
             assist_info = self._assist_last_info
             assist_roi = self._assist_roi_px
             assist_fail_count = self._assist_fail_count
@@ -161,6 +174,7 @@ class DetectorWorker:
             "search_mode_active": search_mode,
             "effective_downscale": effective_downscale,
             "assist_active": assist_active,
+            "assist_active_search": assist_active_search,
             "assist_roi_px": assist_roi_size,
             "assist_roi": assist_roi_text,
             "assist_fails": assist_fail_count,
@@ -650,7 +664,7 @@ class DetectorWorker:
 
         detector_min_interval = max(
             100,
-            int(round(1000.0 / max(1, int(getattr(controls, "detection_assist_fps", 8))))),
+            int(round(1000.0 / max(1, int(getattr(controls, "detection_fps", 20))))),
         )
         detector_now_ms = timestamp_ms
         with self._lock:
@@ -763,7 +777,7 @@ class DetectorWorker:
                         f"init W={init_w} H={init_h} fps_cap={int(getattr(controls, 'detection_fps', 0))} "
                         f"downscale={float(getattr(controls, 'detection_downscale', 1.0)):0.2f} "
                         f"search={search_on} after={int(getattr(controls, 'detection_search_after_ms', 0))}ms "
-                        f"assist={assist_on} afps={int(getattr(controls, 'detection_assist_fps', 0))} "
+                        f"assist={assist_on} "
                         f"pad={float(getattr(controls, 'detection_assist_roi_pad', 0.0)):0.2f} "
                         f"minconf={float(getattr(controls, 'detection_assist_face_detector_min_conf', 0.0)):0.2f} "
                         f"small_area={float(getattr(controls, 'detection_assist_small_face_area', 0.0)):0.3f}"
@@ -794,8 +808,8 @@ class DetectorWorker:
             search_mode_active = False
             if getattr(controls, "detection_search_enable", False):
                 with self._lock:
-                    last_face_ts = self._last_face_ts_ms
-                if last_face_ts <= 0 or (now_stamp - last_face_ts) >= int(
+                    last_live_face_ts = self._last_live_face_ts_ms
+                if last_live_face_ts <= 0 or (now_stamp - last_live_face_ts) >= int(
                     getattr(controls, "detection_search_after_ms", 700)
                 ):
                     effective_scale = float(getattr(controls, "detection_search_downscale", 1.0))
@@ -809,60 +823,90 @@ class DetectorWorker:
                 if last_area > 0.0 and last_area < small_face_thresh:
                     small_face_active = True
 
-            assist_hold_ms = int(getattr(controls, "detection_search_after_ms", 700))
-            with self._lock:
-                last_assist_ok = self._assist_last_success_ms
-            assist_recent = last_assist_ok > 0 and (now_stamp - last_assist_ok) <= assist_hold_ms
-
-            assist_requested = bool(getattr(controls, "detection_assist_enable", True)) and (
-                search_mode_active or small_face_active or assist_recent
-            )
-            assist_active = False
-            if assist_requested and self._ensure_assist_tools(controls):
-                assist_active = True
-
-            assist_reason = "disabled"
-            if not bool(getattr(controls, "detection_assist_enable", True)):
-                assist_reason = "disabled"
-            elif assist_requested and not assist_active:
-                assist_reason = "no_tools"
-            elif search_mode_active:
-                assist_reason = "search"
-            elif small_face_active:
-                assist_reason = "small_face"
-            elif assist_recent:
-                assist_reason = "hold"
+            search_after_ms = int(getattr(controls, "detection_search_after_ms", 700))
+            assist_hold_ms = max(0, search_after_ms)
+            landmarks_recent_ms = max(250, search_after_ms)
+            landmarks_ok_window_ms = max(120, int(round(interval * 1000.0 * 2.0)))
+            assist_fps = desired_fps
+            assist_enable = bool(getattr(controls, "detection_assist_enable", True))
+            explicit_assist_trigger = bool(getattr(controls, "detection_assist_force_search", False))
 
             with self._lock:
-                last_face_ts = self._last_face_ts_ms
+                last_live_face_ts = self._last_live_face_ts_ms
                 last_result_ts = self._last_result_ts_ms
-                last_face_area = self._assist_last_face_area
+                last_trigger_ms = self._assist_last_trigger_ms
 
-            if self._dbg_prev_assist_active is None or assist_active != self._dbg_prev_assist_active:
-                face_age = (now_stamp - last_face_ts) if last_face_ts > 0 else None
-                result_age = (now_stamp - last_result_ts) if last_result_ts > 0 else None
-                face_age_text = f"{face_age}" if face_age is not None else "NA"
-                result_age_text = f"{result_age}" if result_age is not None else "NA"
+            face_age_ms = (now_stamp - last_live_face_ts) if last_live_face_ts > 0 else None
+            result_age_ms = (now_stamp - last_result_ts) if last_result_ts > 0 else None
+            landmarks_ok_now = (
+                face_age_ms is not None
+                and face_age_ms <= landmarks_ok_window_ms
+            )
+            landmarks_recent = (
+                face_age_ms is not None
+                and face_age_ms <= landmarks_recent_ms
+            )
+
+            assist_trigger = assist_enable and (
+                search_mode_active or small_face_active or explicit_assist_trigger
+            ) and (not landmarks_recent)
+            if assist_trigger:
+                with self._lock:
+                    self._assist_last_trigger_ms = now_stamp
+                last_trigger_ms = now_stamp
+
+            assist_recent = last_trigger_ms > 0 and (now_stamp - last_trigger_ms) <= assist_hold_ms
+            assist_search_requested = assist_enable and (
+                assist_trigger or assist_recent
+            ) and (not landmarks_recent)
+
+            assist_search_active = False
+            assist_reason = "disabled"
+            if not assist_enable:
+                assist_reason = "disabled"
+            elif not assist_search_requested:
+                assist_reason = "landmarks_ok" if landmarks_recent else "idle"
+            elif not self._ensure_assist_tools(controls):
+                assist_reason = "no_tools"
+            else:
+                assist_search_active = True
+                if search_mode_active:
+                    assist_reason = "search"
+                elif small_face_active:
+                    assist_reason = "small_face"
+                elif explicit_assist_trigger:
+                    assist_reason = "manual"
+                else:
+                    assist_reason = "hold"
+
+            branch = "ASSIST_SEARCH" if assist_search_active else "NORMAL"
+            if self._dbg_prev_branch != branch or (now_stamp - self._dbg_last_sched_ms) >= 1000:
                 self._dbg(
                     now_stamp,
                     (
-                        f"assist_active={'ON' if assist_active else 'OFF'} reason={assist_reason} "
-                        f"last_face_age={face_age_text}ms last_result_age={result_age_text}ms "
-                        f"last_face_area={last_face_area:0.4f}"
+                        f"sched branch={branch} det_fps={desired_fps} assist_fps={assist_fps} "
+                        f"landmarks_ok_now={1 if landmarks_ok_now else 0} "
+                        f"landmarks_recent={1 if landmarks_recent else 0} "
+                        f"assist_trigger={1 if assist_trigger else 0} "
+                        f"assist_recent={1 if assist_recent else 0} hold_ms={assist_hold_ms} "
+                        f"search={1 if search_mode_active else 0} small_face={1 if small_face_active else 0} "
+                        f"reason={assist_reason} face_age_ms="
+                        f"{face_age_ms if face_age_ms is not None else 'NA'} result_age_ms="
+                        f"{result_age_ms if result_age_ms is not None else 'NA'}"
                     ),
-                    force=True,
                 )
-                self._dbg_prev_assist_active = assist_active
+                self._dbg_prev_branch = branch
+                self._dbg_last_sched_ms = now_stamp
 
             with self._lock:
                 self._search_mode_active = search_mode_active
                 self._effective_downscale = effective_scale
-                self._assist_active = assist_active
+                self._assist_active = assist_search_active
+                self._assist_active_search = assist_search_active
 
             used_live_stream_this_loop = True
-            if assist_active:
+            if assist_search_active:
                 used_live_stream_this_loop = False
-                assist_fps = max(1, int(getattr(controls, "detection_assist_fps", 8)))
                 assist_interval = 1.0 / assist_fps
                 now_wall = time.perf_counter()
                 if self._assist_last_run_wall is not None:
@@ -876,6 +920,7 @@ class DetectorWorker:
 
                 self._run_assist(work_full, controls, now_stamp)
             else:
+                self._assist_last_run_wall = None
                 work = work_full
                 scale = float(max(0.1, min(1.0, effective_scale)))
                 if scale < 1.0:
@@ -936,6 +981,7 @@ class DetectorWorker:
                         self._last_result_ts_ms = result_ts
                         if faces:
                             self._last_face_ts_ms = result_ts
+                            self._last_live_face_ts_ms = result_ts
                             self._assist_last_face_area = max_area
 
                     self._clear_error()
@@ -969,6 +1015,7 @@ class DetectorWorker:
                         with self._lock:
                             self._last_result_ts_ms = 0
                             self._last_face_ts_ms = 0
+                            self._last_live_face_ts_ms = 0
                     except Exception as exc:  # pragma: no cover - runtime guard
                         self._set_error(f"Watchdog restart failed: {exc}")
 

@@ -261,13 +261,6 @@ class ControlsWidget(QWidget):
             lambda value: self._set_attr("detection_assist_enable", bool(value))
         )
 
-        assist_fps = QSpinBox()
-        assist_fps.setRange(1, 30)
-        assist_fps.setValue(self._state.detection_assist_fps)
-        assist_fps.valueChanged.connect(
-            lambda value: self._set_attr("detection_assist_fps", int(value))
-        )
-
         assist_pad = QDoubleSpinBox()
         assist_pad.setRange(0.0, 1.0)
         assist_pad.setSingleStep(0.05)
@@ -364,7 +357,6 @@ class ControlsWidget(QWidget):
         layout.addRow("Search After (ms)", search_after)
         layout.addRow("Search Downscale", search_downscale)
         layout.addRow("", assist_enable)
-        layout.addRow("Assist FPS", assist_fps)
         layout.addRow("Assist ROI Pad", assist_pad)
         layout.addRow("Assist Min Conf", assist_min_conf)
         layout.addRow("Assist Small Face Area", assist_small_area)

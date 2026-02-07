@@ -65,7 +65,6 @@ class ControlsState:
     detection_min_tracking_confidence: float = 0.60
     detection_assist_enable: bool = True
     detection_assist_face_detector_min_conf: float = 0.35
-    detection_assist_fps: int = 8
     detection_assist_roi_pad: float = 0.35
     detection_assist_small_face_area: float = 0.0
     detection_debug_console: bool = False
