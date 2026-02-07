@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import threading
-import time
-
-from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QWidget
 
 from ..core.capture import CaptureService
@@ -19,7 +16,6 @@ from .widgets import ControlsWidget, PreviewWidget
 
 class MainWindow(QMainWindow):
     """Primary application window."""
-    _frame_ready = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -52,27 +48,18 @@ class MainWindow(QMainWindow):
 
         self._pipeline = FramePipeline(self._controls.get_controls_snapshot, self._capture, None)
         self._ui_fps = RollingFPS()
-        self._last_present_time = monotonic_time()
+        self._last_time = monotonic_time()
         self._last_capture_running = False
         self._tick_hz = 60.0
         self._tick_dt = 1.0 / self._tick_hz
-        self._max_steps_per_event = 3
-        self._render_stop = threading.Event()
-        self._render_thread: threading.Thread | None = None
-        self._render_lock = threading.Lock()
-        self._latest_result = None
-        self._latest_result_seq = 0
-        self._presented_result_seq = 0
-        self._present_pending = False
-        self._preview_enabled = True
+        self._accum = 0.0
+        self._max_steps_per_event = 2
 
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.PreciseTimer)
-        self._timer.setInterval(100)
+        self._timer.setInterval(5)
         self._timer.timeout.connect(self._on_tick)
         self._timer.start()
-        self._frame_ready.connect(self._present_latest_result, Qt.QueuedConnection)
-        self._start_render_loop()
 
         self.start_camera_from_controls(self._controls.get_controls_snapshot())
 
@@ -176,34 +163,42 @@ class MainWindow(QMainWindow):
         self._pipeline.set_detector(None)
 
     def _on_tick(self) -> None:
-        preview_enabled = self.isVisible() and self.isActiveWindow()
-        with self._render_lock:
-            self._preview_enabled = preview_enabled
-        self._sync_capture_status()
-        self._sync_detection_status()
+        now = monotonic_time()
+        raw_dt = now - self._last_time
+        self._last_time = now
+        if raw_dt < 0.0:
+            raw_dt = 0.0
 
-    def _present_latest_result(self) -> None:
-        with self._render_lock:
-            result = self._latest_result
-            result_seq = self._latest_result_seq
-            self._present_pending = False
+        self._accum += raw_dt
 
-        if result is None or result_seq == self._presented_result_seq:
+        result = None
+        steps = 0
+        preview_enabled = self.isVisible()
+        while self._accum >= self._tick_dt and steps < self._max_steps_per_event:
+            result = self._pipeline.tick(self._tick_dt, preview_enabled=preview_enabled)
+            self._accum -= self._tick_dt
+            steps += 1
+
+        if self._accum > 0.25:
+            self._accum = 0.0
+
+        if steps == 0:
+            self._sync_capture_status()
+            self._sync_detection_status()
             return
 
-        self._presented_result_seq = result_seq
+        fps = self._ui_fps.fps
+        for _ in range(steps):
+            fps = self._ui_fps.update(self._tick_dt)
 
-        if self.isVisible() and self.isActiveWindow():
-            self._preview.set_frame(result.preview_bgr)
-        now = monotonic_time()
-        ui_dt = now - self._last_present_time
-        self._last_present_time = now
-        if ui_dt <= 0.0:
-            ui_dt = self._tick_dt
-        fps = self._ui_fps.update(ui_dt)
-        self._controls.set_ui_fps(fps)
         if self._output_window is not None and self._output_window.isVisible():
             self._output_window.set_frame(result.output_bgr)
+        if preview_enabled:
+            self._preview.set_frame(result.preview_bgr)
+        self._controls.set_ui_fps(fps)
+
+        self._sync_capture_status()
+        self._sync_detection_status()
 
     def _sync_capture_status(self) -> None:
         running = self._capture.is_running()
@@ -297,7 +292,6 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._timer.stop()
-        self._stop_render_loop()
         if self._output_window is not None:
             self._output_window.close()
         self.stop_detector()
@@ -324,62 +318,3 @@ class MainWindow(QMainWindow):
             self._output_window = None
         else:
             self._output_window.show()
-
-    def _start_render_loop(self) -> None:
-        if self._render_thread is not None and self._render_thread.is_alive():
-            return
-        self._render_stop.clear()
-        self._render_thread = threading.Thread(
-            target=self._run_render_loop,
-            name="FramePipelineLoop",
-            daemon=True,
-        )
-        self._render_thread.start()
-
-    def _stop_render_loop(self) -> None:
-        self._render_stop.set()
-        if self._render_thread is not None:
-            self._render_thread.join(timeout=1.0)
-        self._render_thread = None
-
-    def _run_render_loop(self) -> None:
-        last_time = monotonic_time()
-        accum = 0.0
-        while not self._render_stop.is_set():
-            now = monotonic_time()
-            dt = now - last_time
-            last_time = now
-            if dt < 0.0:
-                dt = 0.0
-            accum += dt
-
-            steps = 0
-            while (
-                accum >= self._tick_dt
-                and steps < self._max_steps_per_event
-                and not self._render_stop.is_set()
-            ):
-                with self._render_lock:
-                    preview_enabled = self._preview_enabled
-                result = self._pipeline.tick(self._tick_dt, preview_enabled=preview_enabled)
-                should_emit = False
-                with self._render_lock:
-                    self._latest_result = result
-                    self._latest_result_seq += 1
-                    if not self._present_pending:
-                        self._present_pending = True
-                        should_emit = True
-                if should_emit:
-                    self._frame_ready.emit()
-                accum -= self._tick_dt
-                steps += 1
-
-            if accum > 0.25:
-                accum = 0.0
-
-            if steps == 0:
-                sleep_for = self._tick_dt - accum
-                if sleep_for > 0.0:
-                    time.sleep(min(sleep_for, 0.005))
-                else:
-                    time.sleep(0.001)

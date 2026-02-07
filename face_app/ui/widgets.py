@@ -6,7 +6,6 @@ from typing import Callable, Optional
 
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -25,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.frame_pipeline import ControlsState, clone_controls
+from .video_frame_widget import VideoFrameWidget
 
 
 class PreviewWidget(QWidget):
@@ -32,38 +32,15 @@ class PreviewWidget(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self._label = QLabel("", self)
-        self._label.setAlignment(Qt.AlignCenter)
-        self._label.setStyleSheet("background-color: black;")
-        self._label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self._label.setScaledContents(True)
-        self._frame_ref: Optional[np.ndarray] = None
+        self._viewer = VideoFrameWidget(keep_aspect=True, parent=self)
+        self._viewer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self._label)
+        layout.addWidget(self._viewer)
 
     def set_frame(self, frame_bgr: Optional[np.ndarray]) -> None:
-        if frame_bgr is None:
-            frame_bgr = np.zeros((360, 640, 3), dtype=np.uint8)
-
-        if not frame_bgr.flags["C_CONTIGUOUS"]:
-            frame_bgr = np.ascontiguousarray(frame_bgr)
-        height, width = frame_bgr.shape[:2]
-        bytes_per_line = frame_bgr.strides[0]
-
-        fmt_bgr = getattr(QImage, "Format_BGR888", None)
-        if fmt_bgr is not None:
-            self._frame_ref = frame_bgr
-            image = QImage(self._frame_ref.data, width, height, bytes_per_line, fmt_bgr)
-        else:
-            rgb = frame_bgr[:, :, ::-1]
-            if not rgb.flags["C_CONTIGUOUS"]:
-                rgb = np.ascontiguousarray(rgb)
-            self._frame_ref = rgb
-            image = QImage(self._frame_ref.data, width, height, self._frame_ref.strides[0], QImage.Format_RGB888)
-
-        self._label.setPixmap(QPixmap.fromImage(image))
+        self._viewer.set_frame(frame_bgr)
 
 class ControlsWidget(QWidget):
     """Control panel with camera inputs and detection settings."""

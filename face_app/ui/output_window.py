@@ -6,8 +6,10 @@ from typing import Optional
 
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QGuiApplication, QImage, QPixmap
-from PySide6.QtWidgets import QMainWindow, QSizePolicy, QLabel, QWidget, QVBoxLayout
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QMainWindow, QWidget
+
+from .video_frame_widget import VideoFrameWidget
 
 
 class OutputWindow(QMainWindow):
@@ -17,46 +19,23 @@ class OutputWindow(QMainWindow):
         super().__init__(parent)
         self.setWindowTitle("Face App Output")
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
-        self._label = QLabel("", self)
-        self._label.setAlignment(Qt.AlignCenter)
-        self._label.setStyleSheet("background-color: black;")
-        self._label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self._viewer = VideoFrameWidget(keep_aspect=False, parent=self)
         self._frame_size: Optional[tuple[int, int]] = None
-        self._frame_ref: Optional[np.ndarray] = None
-
-        container = QWidget(self)
-        layout = QVBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self._label)
-        self.setCentralWidget(container)
+        self.setCentralWidget(self._viewer)
 
     def set_frame(self, frame_bgr: Optional[np.ndarray]) -> None:
         if frame_bgr is None:
             return
 
-        if not frame_bgr.flags["C_CONTIGUOUS"]:
-            frame_bgr = np.ascontiguousarray(frame_bgr)
         height, width = frame_bgr.shape[:2]
-        bytes_per_line = frame_bgr.strides[0]
 
         if self._frame_size != (width, height):
             self._frame_size = (width, height)
-            self._label.setFixedSize(width, height)
+            self._viewer.setFixedSize(width, height)
             self.setFixedSize(width, height)
             self._clamp_to_screen()
 
-        fmt_bgr = getattr(QImage, "Format_BGR888", None)
-        if fmt_bgr is not None:
-            self._frame_ref = frame_bgr
-            image = QImage(self._frame_ref.data, width, height, bytes_per_line, fmt_bgr)
-        else:
-            rgb = frame_bgr[:, :, ::-1]
-            if not rgb.flags["C_CONTIGUOUS"]:
-                rgb = np.ascontiguousarray(rgb)
-            self._frame_ref = rgb
-            image = QImage(self._frame_ref.data, width, height, self._frame_ref.strides[0], QImage.Format_RGB888)
-        pixmap = QPixmap.fromImage(image)
-        self._label.setPixmap(pixmap)
+        self._viewer.set_frame(frame_bgr)
 
     def _clamp_to_screen(self) -> None:
         screen = QGuiApplication.primaryScreen()
