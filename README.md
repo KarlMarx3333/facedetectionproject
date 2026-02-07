@@ -6,9 +6,10 @@ A Python desktop app that captures webcam video, runs MediaPipe Face Landmarker,
 - Live webcam preview
 - MediaPipe Face Landmarker (Tasks API, LIVE_STREAM)
 - Tracking + smoothing for a stable primary face
-- Auto-framing controls (zoom, follow speed, zoom speed, offsets, deadzone, target)
-- Censoring: face / eyes / mouth with blur, pixelate, solid, or bar; rect/oval shapes
-- Debug overlays for FPS, detection/tracking status, crop/deadzone, and more
+- Auto-framing controls (zoom, smart zoom, follow speed, zoom speed, offsets, deadzone, target)
+- Censoring: face / eyes / mouth / eyes_mouth with blur, pixelate, or solid; rect/oval shapes
+- Debug overlays with independent Preview/Output toggles (overlay, text, landmarks, bbox, tracked, regions, crop, deadzone, target, censor)
+- Borderless Output Window for OBS capture
 
 ## Quick Start
 
@@ -46,6 +47,7 @@ python -m face_app.app
 - Downscale (0.5x / 0.75x / 1.0x)
 - Max faces
 - Search mode (full-res when results are missing for a period)
+- Reacquire Assist (ROI pad, min confidence, small-face threshold)
 - Watchdog restart (auto-restart landmarker on stalls)
 - Confidence thresholds (min detection/presence/tracking)
 
@@ -60,24 +62,22 @@ python -m face_app.app
 
 ### Auto-frame
 - Enable auto-framing
-- Zoom, follow speed, zoom speed
+- Zoom + Smart Zoom, follow speed, zoom speed
 - Deadzone
 - Offsets (X/Y)
 - Target (center or nose)
 
 ### Censor
 - Enable censor
-- Mode: face / eyes / mouth
-- Method: blur / pixelate / solid / bar
+- Mode: face / eyes / mouth / eyes_mouth
+- Method: blur / pixelate / solid
 - Shape: rect / oval
 - Strength + padding
 
 ### Debug
-- Overlay and FPS
-- Landmarks / bbox
-- Tracked rects + regions
-- Auto-frame crop/deadzone/target
-- Censor rects
+- Two toggle rows: Preview and Output
+- Columns: Overlay / Text / LM / BBox / Trk / Reg / Crop / DZ / Tgt / Censor
+- Output Window button toggles a clean borderless output window for OBS capture
 
 ## Troubleshooting
 - **Camera won’t open**: try a different device index, verify camera permissions, or close other apps using the camera.
@@ -111,6 +111,8 @@ face_app/
     smoothing.py
   ui/
     main_window.py
+    output_window.py
+    video_frame_widget.py
     widgets.py
 Docs/
   DESIGN_SPEC.md

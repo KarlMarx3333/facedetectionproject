@@ -11,7 +11,7 @@ Capture thread
   -> DetectionFrame (latest-only)
   -> FaceTracker (smoothing + primary selection)
   -> Effects chain (autoframe -> censor)
-  -> UI preview render (QTimer on UI thread)
+  -> UI render (preview + optional output window)
 ```
 
 Rendering always uses the latest available detection/tracking state (latest-frame wins, no queues).
@@ -19,9 +19,9 @@ Rendering always uses the latest available detection/tracking state (latest-fram
 ## Threading Model
 - **Capture thread** (`core/capture.py`): Continuously reads frames from `cv2.VideoCapture` and stores only the latest frame + timestamp.
 - **DetectorWorker thread** (`core/threading.py`): Pulls the latest frame, optionally downsamples, submits to MediaPipe, and parses results into a latest-only `DetectionFrame`.
-- **UI thread** (`ui/main_window.py`): Runs a `QTimer` tick loop (~60 Hz), invokes the pipeline, and draws the final frame.
+- **UI thread** (`ui/main_window.py`): Runs a `QTimer` polling loop with fixed-step pipeline ticks (target 60 Hz), then updates preview/output widgets.
 
-No heavy work happens on the UI thread beyond drawing the final frame.
+Capture and detection inference are off-thread; frame pipeline/effects/render presentation happen on the UI thread.
 
 ## Core Modules and Responsibilities
 
@@ -54,7 +54,7 @@ No heavy work happens on the UI thread beyond drawing the final frame.
 - `base.py`: effect interface.
 - `chain.py`: sequential effect runner.
 - `autoframe.py`: smooth crop/zoom/offset/deadzone.
-- `censor_face.py`, `censor_eyes.py`, `censor_mouth.py`: apply blur/pixelate/solid/bar.
+- `censor_face.py`, `censor_eyes.py`, `censor_mouth.py`: apply blur/pixelate/solid (legacy `bar` values map to solid).
 - `utils.py`: region helpers and fast blur.
 
 ### `face_app/core/frame_pipeline.py`
@@ -64,7 +64,9 @@ No heavy work happens on the UI thread beyond drawing the final frame.
 
 ### `face_app/ui/*`
 - `main_window.py`: QMainWindow, QTimer loop, service orchestration, status text.
-- `widgets.py`: control panels + PreviewWidget (frame display).
+- `widgets.py`: control panels + `PreviewWidget` wrapper around `VideoFrameWidget`.
+- `output_window.py`: borderless OBS-friendly output window.
+- `video_frame_widget.py`: direct `QImage` painter path for preview/output frame rendering.
 
 ## Key Data Structures
 

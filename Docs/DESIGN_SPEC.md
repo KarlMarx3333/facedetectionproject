@@ -42,9 +42,8 @@ The UI thread must **never** perform:
 
 * camera reads
 * model inference
-* heavy image processing
 
-All compute happens off-thread.
+Capture and model inference run off-thread. The current implementation performs tracking/effects/render composition on the UI tick.
 
 ---
 
@@ -99,7 +98,7 @@ Tracking / Smoothing
 ↓
 Effects Engine
 ↓
-Preview Renderer (UI Thread)
+Preview/Output Renderer (UI Thread)
 
 Detection runs asynchronously from rendering.
 
@@ -330,7 +329,7 @@ For each landmark group:
 * Gaussian blur
 * Pixelation
 * Solid fill
-* Black bar
+* (legacy `bar` values map to solid fill internally)
 
 Optional future upgrades:
 
@@ -350,7 +349,7 @@ Owns the camera.
 Owns model inference.
 
 **UI Thread**
-Render only.
+Fixed-step pipeline tick + render presentation.
 
 Never violate ownership boundaries.
 

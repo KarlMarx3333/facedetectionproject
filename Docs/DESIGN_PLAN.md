@@ -74,11 +74,11 @@ face_app/
 
 ### Key rule
 
-**UI never blocks.** UI asks pipeline for latest rendered frame to display.
+**Keep UI work bounded.** Camera capture + detection run off-thread; rendering uses a fixed-step UI tick.
 
 ## 2. App loop concept
 
-* A `QTimer` runs at e.g. 60hz:
+* A `QTimer` polls at high frequency and advances a fixed-step loop (target ~60hz):
 
   * grab latest camera frame (or from capture thread)
   * fetch latest detection results (from detector worker)
@@ -271,7 +271,7 @@ Shared helpers in `effects/utils.py`:
 Rect source:
 
 * from tracked face bbox (landmark min/max + padding)
-* method: blur / pixelate / solid / black bar
+* method: blur / pixelate / solid (legacy `bar` values map to solid)
 * padding slider
 * optional shape: rectangle vs oval (oval is a mask)
 
@@ -312,7 +312,7 @@ Right: controls panels
 
 ### Preview widget
 
-* A QLabel displaying QPixmap
+* A preview widget that draws QImage frames directly (no per-frame QPixmap scaling)
 * A “debug overlay” toggle to draw landmarks/rects (super useful)
 
 ## 2. Controls (right panel)
@@ -338,18 +338,16 @@ Group boxes:
 ### Censor
 
 * enable
-* mode dropdown: face / eyes / mouth
-* method dropdown: blur / pixelate / solid / bar
+* mode dropdown: face / eyes / mouth / eyes_mouth
+* method dropdown: blur / pixelate / solid
 * strength slider (sigma or block size)
 * padding slider
 * shape dropdown (rect/oval) for face mode
 
 ### Debug
 
-* show landmarks
-* show target/crop rect
-* show censor rects
-* show FPS (render + detect)
+* Preview + Output overlay rows
+* show text / landmarks / bbox / tracked / regions / crop / deadzone / target / censor rects
 
 ## 3. Data flow
 
