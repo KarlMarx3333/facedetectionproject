@@ -10,7 +10,13 @@ from .base import Effect
 from .utils import apply_effect_in_poly
 from ..core.pipeline_state import PipelineState
 from ..core.pipeline_types import FrameContext, FramePacket
-from ..detection.landmark_indices import MOUTH_IDX
+from ..detection.landmark_indices import (
+    MOUTH_BOTTOM_IDX,
+    MOUTH_IDX,
+    MOUTH_LEFT_IDX,
+    MOUTH_RIGHT_IDX,
+    MOUTH_TOP_IDX,
+)
 from ..detection.types import FaceDetection
 
 try:
@@ -89,6 +95,61 @@ def map_norm_point_to_output_px(
 
 
 def build_mouth_poly(
+    landmarks: list[Tuple[float, float]],
+    packet: FramePacket,
+    pad: float,
+) -> tuple[Optional[np.ndarray], Optional[Tuple[int, int, int, int]]]:
+    anchor_indices = (MOUTH_LEFT_IDX, MOUTH_RIGHT_IDX, MOUTH_TOP_IDX, MOUTH_BOTTOM_IDX)
+    if not all(0 <= idx < len(landmarks) for idx in anchor_indices):
+        return build_mouth_poly_from_many_points(landmarks, packet, pad)
+
+    left = map_norm_point_to_output_px(
+        landmarks[MOUTH_LEFT_IDX][0], landmarks[MOUTH_LEFT_IDX][1], packet
+    )
+    right = map_norm_point_to_output_px(
+        landmarks[MOUTH_RIGHT_IDX][0], landmarks[MOUTH_RIGHT_IDX][1], packet
+    )
+    top = map_norm_point_to_output_px(
+        landmarks[MOUTH_TOP_IDX][0], landmarks[MOUTH_TOP_IDX][1], packet
+    )
+    bottom = map_norm_point_to_output_px(
+        landmarks[MOUTH_BOTTOM_IDX][0], landmarks[MOUTH_BOTTOM_IDX][1], packet
+    )
+    if left is None or right is None or top is None or bottom is None:
+        return build_mouth_poly_from_many_points(landmarks, packet, pad)
+
+    x0 = min(left[0], right[0])
+    x1 = max(left[0], right[0])
+    y0 = min(top[1], bottom[1])
+    y1 = max(top[1], bottom[1])
+
+    w = max(1.0, x1 - x0)
+    h = max(1.0, y1 - y0)
+    pad_px = pad * max(w, h)
+    x0 -= pad_px
+    x1 += pad_px
+    y0 -= pad_px
+    y1 += pad_px
+
+    dst_w, dst_h = packet.transform.dst_size
+    if dst_w <= 0 or dst_h <= 0:
+        return build_mouth_poly_from_many_points(landmarks, packet, pad)
+
+    x0 = max(0.0, min(float(dst_w - 1), x0))
+    y0 = max(0.0, min(float(dst_h - 1), y0))
+    x1 = max(x0 + 1.0, min(float(dst_w), x1))
+    y1 = max(y0 + 1.0, min(float(dst_h), y1))
+
+    rect_x = int(round(x0))
+    rect_y = int(round(y0))
+    rect_w = max(1, int(round(x1 - x0)))
+    rect_h = max(1, int(round(y1 - y0)))
+    rect = (rect_x, rect_y, rect_w, rect_h)
+    poly = _rect_to_poly(rect)
+    return poly, rect
+
+
+def build_mouth_poly_from_many_points(
     landmarks: list[Tuple[float, float]],
     packet: FramePacket,
     pad: float,

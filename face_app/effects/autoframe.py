@@ -8,6 +8,7 @@ from typing import Optional, Tuple
 from .base import Effect
 from ..core.pipeline_state import PipelineState
 from ..core.pipeline_types import FrameContext, FramePacket
+from ..detection.landmark_indices import LEFT_EYE_IDX, RIGHT_EYE_IDX
 from ..detection.types import FaceDetection
 from ..tracking.face_tracker import TrackedFaceState
 
@@ -29,6 +30,12 @@ class AutoframeEffect(Effect):
         self._cw_px = 0.0
         self._ch_px = 0.0
         self._last_face_ms: Optional[int] = None
+        self._smart_prev_enabled = False
+        self._smart_ref_eye_px: Optional[float] = None
+        self._smart_ref_bbox_px: Optional[float] = None
+        self._smart_eye_px_sm: Optional[float] = None
+        self._smart_bbox_px_sm: Optional[float] = None
+        self._smart_last_zoom = 1.0
 
     def apply(self, packet: FramePacket, ctx: FrameContext, state: PipelineState, controls) -> FramePacket:
         if cv2 is None:
@@ -58,13 +65,76 @@ class AutoframeEffect(Effect):
         target_x += offset_x * width
         target_y += offset_y * height
 
-        zoom = max(1.0, float(getattr(controls, "autoframe_zoom", 1.0)))
-        if not face_visible and not hold_center:
-            zoom = 1.0
+        smart = bool(getattr(controls, "autoframe_smart_zoom_enable", False))
+        zoom_setting = max(1.0, float(getattr(controls, "autoframe_zoom", 1.0)))
+
+        if smart and not self._smart_prev_enabled:
+            self._smart_ref_eye_px = None
+            self._smart_ref_bbox_px = None
+            self._smart_eye_px_sm = None
+            self._smart_bbox_px_sm = None
+            self._smart_last_zoom = zoom_setting
+
+        zoom_request = zoom_setting
+        if smart:
+            if face_visible:
+                face_for_measure = select_face_for_measure(state)
+                eye_px = None
+                bbox_px = None
+                if face_for_measure is not None:
+                    eye_px = compute_eye_distance_px(face_for_measure, width, height)
+                    bbox_px = compute_bbox_scale_px(face_for_measure, width, height)
+
+                if eye_px is not None:
+                    if self._smart_eye_px_sm is None:
+                        self._smart_eye_px_sm = eye_px
+                    else:
+                        self._smart_eye_px_sm = exp_smooth_scalar(
+                            self._smart_eye_px_sm, eye_px, 6.0, dt
+                        )
+                    if self._smart_ref_eye_px is None:
+                        self._smart_ref_eye_px = self._smart_eye_px_sm
+
+                if bbox_px is not None:
+                    if self._smart_bbox_px_sm is None:
+                        self._smart_bbox_px_sm = bbox_px
+                    else:
+                        self._smart_bbox_px_sm = exp_smooth_scalar(
+                            self._smart_bbox_px_sm, bbox_px, 6.0, dt
+                        )
+                    if self._smart_ref_bbox_px is None:
+                        self._smart_ref_bbox_px = self._smart_bbox_px_sm
+
+                measure_ref = None
+                measure_cur = None
+                if self._smart_ref_eye_px is not None and self._smart_eye_px_sm is not None:
+                    measure_ref = self._smart_ref_eye_px
+                    measure_cur = self._smart_eye_px_sm
+                elif self._smart_ref_bbox_px is not None and self._smart_bbox_px_sm is not None:
+                    measure_ref = self._smart_ref_bbox_px
+                    measure_cur = self._smart_bbox_px_sm
+
+                if measure_ref is not None and measure_cur is not None and measure_cur > 1e-3:
+                    target_measure_px = measure_ref * zoom_setting
+                    zoom_request = target_measure_px / measure_cur
+                    zoom_request = clamp(zoom_request, 1.0, 3.0)
+                    self._smart_last_zoom = zoom_request
+                else:
+                    zoom_request = zoom_setting
+            elif not hold_center:
+                zoom_request = 1.0
+            else:
+                zoom_request = clamp(self._smart_last_zoom, 1.0, 3.0)
+        elif not face_visible and not hold_center:
+            zoom_request = 1.0
+
+        if smart:
+            self._smart_last_zoom = zoom_request
+        self._smart_prev_enabled = smart
 
         out_ar = float(width) / float(height)
-        req_w = width / zoom
-        req_h = height / zoom
+        req_w = width / zoom_request
+        req_h = height / zoom_request
 
         if req_w / max(1e-6, req_h) > out_ar:
             desired_cw = req_w
@@ -175,9 +245,18 @@ class AutoframeEffect(Effect):
         state.notes["autoframe_ar_out"] = out_ar
         state.notes["autoframe_ar_crop"] = float(crop_w) / max(1.0, float(crop_h))
         state.notes["autoframe_zoom_setting"] = float(getattr(controls, "autoframe_zoom", 1.0))
-        state.notes["autoframe_zoom_active"] = float(zoom)
+        state.notes["autoframe_zoom_active"] = float(zoom_request)
         state.notes["autoframe_crop_px"] = (int(crop_w), int(crop_h))
         state.notes["autoframe_zoom_actual"] = float(width / max(1.0, crop_w))
+        state.notes["autoframe_smart_zoom"] = smart
+        if smart and self._smart_eye_px_sm is not None:
+            state.notes["autoframe_smart_eye_px"] = float(self._smart_eye_px_sm)
+        if smart and self._smart_bbox_px_sm is not None:
+            state.notes["autoframe_smart_bbox_px"] = float(self._smart_bbox_px_sm)
+        if smart and self._smart_ref_eye_px is not None:
+            state.notes["autoframe_smart_ref_eye_px"] = float(self._smart_ref_eye_px)
+        if smart and self._smart_ref_bbox_px is not None:
+            state.notes["autoframe_smart_ref_bbox_px"] = float(self._smart_ref_bbox_px)
 
         return packet
 
@@ -231,6 +310,55 @@ def largest_face(faces: list[FaceDetection]) -> Optional[FaceDetection]:
 def center_from_bbox(bbox_norm: Tuple[float, float, float, float]) -> Tuple[float, float]:
     x, y, w, h = bbox_norm
     return (x + w * 0.5, y + h * 0.5)
+
+
+def select_face_for_measure(state: PipelineState) -> Optional[FaceDetection]:
+    detections = state.detections
+    if not detections or not detections.faces:
+        return None
+    if state.tracked and state.tracked.valid:
+        idx = state.tracked.face_index
+        if 0 <= idx < len(detections.faces):
+            return detections.faces[idx]
+    return largest_face(detections.faces)
+
+
+def _mean_landmark(
+    landmarks: list[Tuple[float, float]],
+    idx_list: list[int],
+) -> Optional[Tuple[float, float]]:
+    xs = []
+    ys = []
+    for idx in idx_list:
+        if 0 <= idx < len(landmarks):
+            x, y = landmarks[idx]
+            xs.append(x)
+            ys.append(y)
+    if not xs:
+        return None
+    return (sum(xs) / len(xs), sum(ys) / len(ys))
+
+
+def compute_eye_distance_px(face: FaceDetection, width: int, height: int) -> Optional[float]:
+    if not face.landmarks_2d:
+        return None
+    left = _mean_landmark(face.landmarks_2d, LEFT_EYE_IDX)
+    right = _mean_landmark(face.landmarks_2d, RIGHT_EYE_IDX)
+    if left is None or right is None:
+        return None
+    dx = (right[0] - left[0]) * float(width)
+    dy = (right[1] - left[1]) * float(height)
+    dist = math.hypot(dx, dy)
+    if dist <= 0.0:
+        return None
+    return dist
+
+
+def compute_bbox_scale_px(face: FaceDetection, width: int, height: int) -> float:
+    _, _, w_norm, h_norm = face.bbox_norm
+    w_px = max(1.0, w_norm * float(width))
+    h_px = max(1.0, h_norm * float(height))
+    return math.sqrt(max(1.0, w_px * h_px))
 
 
 def nose_from_state(state: PipelineState) -> Optional[Tuple[float, float]]:
@@ -325,8 +453,8 @@ def clamp_step_scalar(cur: float, tgt: float, max_speed: float, dt: float) -> fl
 
 
 def smooth_with_speed_limit_scalar(cur: float, tgt: float, k: float, max_speed: float, dt: float) -> float:
-    interim = clamp_step_scalar(cur, tgt, max_speed, dt)
-    return exp_smooth_scalar(cur, interim, k, dt)
+    desired = exp_smooth_scalar(cur, tgt, k, dt)
+    return clamp_step_scalar(cur, desired, max_speed, dt)
 
 
 def lerp(a: float, b: float, t: float) -> float:

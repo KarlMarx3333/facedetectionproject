@@ -43,6 +43,7 @@ class ControlsState:
     autoframe_offset_x: float = 0.0
     autoframe_offset_y: float = -0.05
     autoframe_target: str = "center"
+    autoframe_smart_zoom_enable: bool = False
 
     censor_enable: bool = False
     censor_mode: str = "face"
@@ -381,16 +382,17 @@ class FramePipeline:
             z_set = float(getattr(controls, "autoframe_zoom", 1.0))
             z_act = state.notes.get("autoframe_zoom_actual")
             crop_px = state.notes.get("autoframe_crop_px")
+            smart_text = ", Smart Zoom" if bool(getattr(controls, "autoframe_smart_zoom_enable", False)) else ""
             if isinstance(crop_px, tuple) and len(crop_px) == 2:
                 cw, ch = crop_px
                 if isinstance(z_act, (int, float)):
                     lines.append(
-                        f"Autoframe: ON (Zoom set {z_set:0.2f}, actual {float(z_act):0.2f}, crop {cw}x{ch})"
+                        f"Autoframe: ON (Zoom set {z_set:0.2f}, actual {float(z_act):0.2f}, crop {cw}x{ch}{smart_text})"
                     )
                 else:
-                    lines.append(f"Autoframe: ON (Zoom set {z_set:0.2f}, crop {cw}x{ch})")
+                    lines.append(f"Autoframe: ON (Zoom set {z_set:0.2f}, crop {cw}x{ch}{smart_text})")
             else:
-                lines.append(f"Autoframe: ON (Zoom set {z_set:0.2f})")
+                lines.append(f"Autoframe: ON (Zoom set {z_set:0.2f}{smart_text})")
         else:
             lines.append("Autoframe: OFF")
 

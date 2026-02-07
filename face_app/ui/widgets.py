@@ -544,6 +544,15 @@ class ControlsWidget(QWidget):
         zoom.setValue(self._state.autoframe_zoom)
         zoom.valueChanged.connect(lambda value: self._set_attr("autoframe_zoom", float(value)))
 
+        smart_zoom = QCheckBox("Smart Zoom")
+        smart_zoom.setChecked(self._state.autoframe_smart_zoom_enable)
+        smart_zoom.setToolTip(
+            "When enabled, Zoom sets desired face size; the crop zoom auto-adjusts with distance."
+        )
+        smart_zoom.toggled.connect(
+            lambda value: self._set_attr("autoframe_smart_zoom_enable", bool(value))
+        )
+
         follow_speed = QDoubleSpinBox()
         follow_speed.setRange(0.1, 1.0)
         follow_speed.setSingleStep(0.05)
@@ -588,6 +597,7 @@ class ControlsWidget(QWidget):
 
         layout.addRow("", enable)
         layout.addRow("Zoom", zoom)
+        layout.addRow("", smart_zoom)
         layout.addRow("Follow Speed", follow_speed)
         layout.addRow("Zoom Speed", zoom_speed)
         layout.addRow("Deadzone", deadzone)
