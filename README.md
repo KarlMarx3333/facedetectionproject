@@ -13,10 +13,11 @@ A Python desktop app that captures webcam video, runs MediaPipe Face Landmarker,
 ## Quick Start
 
 ### Python
-Use a recent Python 3.x (the repo doesn’t pin a specific minor version).
+Use Python 3.11 (64-bit recommended). Dependencies are pinned in `requirements.txt` for reproducible installs.
 
 ### Install
 ```bash
+python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
