@@ -24,6 +24,7 @@ class MPFaceLandmarker:
     ) -> None:
         self._lock = threading.Lock()
         self._pending_raw: Optional[Tuple[int, Any]] = None
+        self._latest_raw: Optional[Tuple[int, Any]] = None
         self._last_submit_ts_ms = 0
         self._last_result_ts_ms = 0
         self._last_result_wall: Optional[float] = None
@@ -72,8 +73,10 @@ class MPFaceLandmarker:
     def model_path(self) -> str:
         return self._model_path
 
-    def get_latest(self) -> Optional[Any]:
-        return None
+    def get_latest(self) -> Optional[Tuple[int, Any]]:
+        """Return the most recent callback payload without draining the queue."""
+        with self._lock:
+            return self._latest_raw
 
     def close(self) -> None:
         if self._closed:
@@ -88,6 +91,7 @@ class MPFaceLandmarker:
             self._landmarker.close()
             self._landmarker = self._create_landmarker()
             self._pending_raw = None
+            self._latest_raw = None
             self._last_submit_ts_ms = 0
             self._last_result_ts_ms = 0
             self._last_result_wall = None
@@ -113,7 +117,9 @@ class MPFaceLandmarker:
         with self._lock:
             if self._closed:
                 return
-            self._pending_raw = (timestamp_ms, result.face_landmarks)
+            payload = (timestamp_ms, result.face_landmarks)
+            self._pending_raw = payload
+            self._latest_raw = payload
             self._last_result_ts_ms = timestamp_ms
             now = time.perf_counter()
             if self._last_result_wall is not None:

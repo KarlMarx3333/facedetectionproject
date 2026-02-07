@@ -214,15 +214,19 @@ class MainWindow(QMainWindow):
         assist_fails = status.get("assist_fails")
         assist_last_success_age_ms = status.get("assist_last_success_age_ms")
         assist_info = status.get("assist_info")
+        detector_running = self._detector.is_running()
+        watchdog_ms = int(getattr(snapshot, "detection_watchdog_restart_ms", 5000))
+        has_recent_result = isinstance(age_ms, (int, float)) and age_ms <= watchdog_ms
+        error_active = bool(error) and (not detector_running or not has_recent_result)
 
         if not snapshot.detection_enable:
             self._controls.set_detection_status("Detection disabled (toggle to enable).")
-        elif not self._detector.is_running():
+        elif not detector_running:
             if error:
                 self._controls.set_detection_status(f"Detection stopped: {error}")
             else:
                 self._controls.set_detection_status("Detection stopped.")
-        elif error:
+        elif error_active:
             self._controls.set_detection_status(f"Detection error: {error}")
         else:
             age_text = f", age {age_ms} ms" if isinstance(age_ms, (int, float)) else ""
@@ -253,9 +257,10 @@ class MainWindow(QMainWindow):
                     assist_text = f", assist {state_text} ({', '.join(assist_parts)})"
                 else:
                     assist_text = f", assist {state_text}"
+            last_issue_text = f", last issue: {error}" if error else ""
             self._controls.set_detection_status(
                 f"Detection running (submit {submit_fps:0.1f} / results {result_fps:0.1f} FPS"
-                f"{age_text}, {search_text}{ds_text}{assist_text})"
+                f"{age_text}, {search_text}{ds_text}{assist_text}{last_issue_text})"
             )
 
     def closeEvent(self, event) -> None:  # noqa: N802

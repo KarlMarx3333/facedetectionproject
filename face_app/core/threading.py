@@ -79,6 +79,7 @@ class DetectorWorker:
         with self._lock:
             self._last_result_ts_ms = 0
             self._last_face_ts_ms = 0
+            self._last_error = ""
             self._assist_last_face_area = 0.0
             self._assist_roi_px = None
             self._assist_fail_count = 0
@@ -306,6 +307,7 @@ class DetectorWorker:
             self._last_face_ts_ms = timestamp_ms
             self._assist_last_face_area = area
 
+        self._clear_error()
         self._update_result_fps()
 
     def _bbox_to_roi_px(
@@ -936,6 +938,7 @@ class DetectorWorker:
                             self._last_face_ts_ms = result_ts
                             self._assist_last_face_area = max_area
 
+                    self._clear_error()
                     result_now_ms = now_ms()
                     age_ms = max(0, result_now_ms - result_ts)
                     self._dbg(result_now_ms, f"LS result: faces={len(faces)} age={age_ms}ms")
@@ -979,6 +982,10 @@ class DetectorWorker:
     def _set_error(self, message: str) -> None:
         with self._lock:
             self._last_error = message
+
+    def _clear_error(self) -> None:
+        with self._lock:
+            self._last_error = ""
 
     def _set_running(self, value: bool) -> None:
         with self._lock:
