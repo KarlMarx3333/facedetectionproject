@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
 import numpy as np
+
+
+@lru_cache(maxsize=8)
+def _load_model_asset_bytes(model_path: str) -> bytes:
+    """Load and cache model bytes so Tasks can use model_asset_buffer."""
+    return Path(model_path).read_bytes()
 
 
 
@@ -31,14 +38,16 @@ class MPFaceLandmarker:
         self._result_fps = 0.0
         self._closed = False
 
-        self._model_path = model_path
+        model_file = Path(model_path)
+        self._model_path = str(model_file)
         self._max_num_faces = max_num_faces
         self._min_face_detection_confidence = float(min(1.0, max(0.0, min_face_detection_confidence)))
         self._min_face_presence_confidence = float(min(1.0, max(0.0, min_face_presence_confidence)))
         self._min_tracking_confidence = float(min(1.0, max(0.0, min_tracking_confidence)))
 
-        if not Path(model_path).is_file():
-            raise RuntimeError(f"Model not found at {model_path}")
+        if not model_file.is_file():
+            raise RuntimeError(f"Model not found at {self._model_path}")
+        self._model_bytes = _load_model_asset_bytes(str(model_file.resolve()))
 
         try:
             import mediapipe as mp
@@ -129,7 +138,7 @@ class MPFaceLandmarker:
             self._last_result_wall = now
 
     def _create_landmarker(self):
-        base_options = self._mp_tasks.BaseOptions(model_asset_path=self._model_path)
+        base_options = self._mp_tasks.BaseOptions(model_asset_buffer=self._model_bytes)
         options_kwargs = {
             "base_options": base_options,
             "running_mode": self._vision.RunningMode.LIVE_STREAM,
@@ -166,7 +175,8 @@ class MPFaceLandmarkerImage:
         min_face_presence_confidence: float = 0.6,
         min_tracking_confidence: float = 0.6,
     ) -> None:
-        if not Path(model_path).is_file():
+        model_file = Path(model_path)
+        if not model_file.is_file():
             raise RuntimeError(f"Model not found at {model_path}")
 
         try:
@@ -185,13 +195,14 @@ class MPFaceLandmarkerImage:
         self._dbg_every_ms = 250
         self._dbg_counter = 0
 
-        self._model_path = model_path
+        self._model_path = str(model_file)
+        self._model_bytes = _load_model_asset_bytes(str(model_file.resolve()))
         self._max_num_faces = max_num_faces
         self._min_face_detection_confidence = float(min(1.0, max(0.0, min_face_detection_confidence)))
         self._min_face_presence_confidence = float(min(1.0, max(0.0, min_face_presence_confidence)))
         self._min_tracking_confidence = float(min(1.0, max(0.0, min_tracking_confidence)))
 
-        base_options = self._mp_tasks.BaseOptions(model_asset_path=self._model_path)
+        base_options = self._mp_tasks.BaseOptions(model_asset_buffer=self._model_bytes)
         options_kwargs = {
             "base_options": base_options,
             "running_mode": self._vision.RunningMode.IMAGE,
