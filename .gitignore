@@ -47,4 +47,6 @@ recordings/
 
 # Zip artifacts
 *.zip
+# Local ML model assets
+face_app/assets/models/*.task
 Repo_zipper.ps1
