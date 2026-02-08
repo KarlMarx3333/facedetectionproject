@@ -47,3 +47,4 @@ recordings/
 
 # Zip artifacts
 *.zip
+Repo_zipper.ps1
