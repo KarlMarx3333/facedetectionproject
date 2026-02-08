@@ -19,6 +19,7 @@ class VideoFrameWidget(QWidget):
         self._image: Optional[QImage] = None
         self._keep_aspect = bool(keep_aspect)
         self._bg_color = Qt.black
+        self._bgr_format = getattr(QImage, "Format_BGR888", None)
 
     def set_frame(self, frame_bgr: Optional[np.ndarray]) -> None:
         if frame_bgr is None:
@@ -31,8 +32,8 @@ class VideoFrameWidget(QWidget):
         height, width = frame_bgr.shape[:2]
         bytes_per_line = frame_bgr.strides[0]
 
-        if hasattr(QImage, "Format_BGR888"):
-            self._image = QImage(frame_bgr.data, width, height, bytes_per_line, QImage.Format_BGR888)
+        if self._bgr_format is not None:
+            self._image = QImage(frame_bgr.data, width, height, bytes_per_line, self._bgr_format)
         else:
             rgb = frame_bgr[:, :, ::-1].copy()
             self._frame_ref = rgb

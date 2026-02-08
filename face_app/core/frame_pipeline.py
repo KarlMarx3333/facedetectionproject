@@ -159,11 +159,6 @@ class FramePipeline:
         if cv2 is None:
             return RenderResult(output_bgr=frame, preview_bgr=frame)
 
-        if controls.flip_horizontal:
-            output = cv2.flip(frame, 1)
-        else:
-            output = frame.copy()
-
         now = now_ms()
 
         detection_frame: Optional[DetectionFrame] = None
@@ -225,6 +220,15 @@ class FramePipeline:
 
         active_effects = self._build_effects_list(controls)
         effect_names = [effect.name for effect in active_effects]
+
+        # Use the capture frame directly when safe to avoid a full-frame copy.
+        # We only require a writable base if we are about to run pixel-modifying effects.
+        if controls.flip_horizontal:
+            output = cv2.flip(frame, 1)
+        elif active_effects:
+            output = frame.copy()
+        else:
+            output = frame
 
         packet = FramePacket(
             frame_bgr=output,
