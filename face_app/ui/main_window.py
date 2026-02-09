@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QWidget
+from PySide6.QtWidgets import QMainWindow, QSplitter, QVBoxLayout, QWidget
 
 from ..core.capture import CaptureService
 from ..core.frame_pipeline import ControlsState, FramePipeline
@@ -38,12 +38,22 @@ class MainWindow(QMainWindow):
             on_restart_detection=self.restart_detection_from_controls,
             on_toggle_output_window=self.toggle_output_window,
         )
+        self._preview.setMinimumSize(640, 360)
+        self._controls.setMinimumWidth(max(360, self._controls.minimumWidth()))
 
         central = QWidget(self)
-        layout = QHBoxLayout(central)
+        layout = QVBoxLayout(central)
         layout.setContentsMargins(8, 8, 8, 8)
-        layout.addWidget(self._preview, stretch=3)
-        layout.addWidget(self._controls, stretch=1)
+        layout.setSpacing(0)
+
+        self._splitter = QSplitter(Qt.Horizontal, central)
+        self._splitter.setChildrenCollapsible(False)
+        self._splitter.addWidget(self._preview)
+        self._splitter.addWidget(self._controls)
+        self._splitter.setStretchFactor(0, 3)
+        self._splitter.setStretchFactor(1, 1)
+        self._splitter.setSizes([1200, 420])
+        layout.addWidget(self._splitter)
         self.setCentralWidget(central)
 
         self._pipeline = FramePipeline(self._controls.get_controls_snapshot, self._capture, None)
@@ -168,6 +178,9 @@ class MainWindow(QMainWindow):
         self._last_time = now
         if raw_dt < 0.0:
             raw_dt = 0.0
+
+        controls = self._controls.get_controls_snapshot()
+        self._apply_output_window_options(controls)
 
         self._accum += raw_dt
 
@@ -308,9 +321,20 @@ class MainWindow(QMainWindow):
             float(getattr(controls, "detection_min_tracking_confidence", 0.6)),
         )
 
+    def _apply_output_window_options(self, controls: ControlsState) -> None:
+        if self._output_window is None:
+            return
+        self._output_window.apply_options(
+            resizable=bool(getattr(controls, "output_window_resizable", True)),
+            scale_percent=int(getattr(controls, "output_window_scale_percent", 100)),
+            always_on_top=bool(getattr(controls, "output_window_always_on_top", False)),
+            click_through=bool(getattr(controls, "output_window_click_through", False)),
+        )
+
     def toggle_output_window(self) -> None:
         if self._output_window is None:
-            self._output_window = OutputWindow(self)
+            self._output_window = OutputWindow()
+            self._apply_output_window_options(self._controls.get_controls_snapshot())
             self._output_window.show()
             return
         if self._output_window.isVisible():

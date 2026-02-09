@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
+    QSlider,
     QSizePolicy,
     QSpinBox,
     QVBoxLayout,
@@ -717,7 +718,50 @@ class ControlsWidget(QWidget):
         output_button.setToolTip("Show/Hide clean program output window for OBS capture")
         output_button.clicked.connect(self._handle_toggle_output_window)
 
+        output_resizable = QCheckBox("Output Resizable")
+        output_resizable.setChecked(self._state.output_window_resizable)
+        output_resizable.setToolTip(
+            "Allow the output window to be resized and scale content while keeping aspect ratio."
+        )
+        output_resizable.toggled.connect(
+            lambda value: self._set_attr("output_window_resizable", bool(value))
+        )
+
+        output_scale_label = QLabel(f"Output Scale: {int(self._state.output_window_scale_percent)}%")
+        output_scale = QSlider(Qt.Horizontal)
+        output_scale.setRange(25, 200)
+        output_scale.setSingleStep(5)
+        output_scale.setPageStep(10)
+        output_scale.setValue(int(self._state.output_window_scale_percent))
+        output_scale.setToolTip("Scale the output window size relative to source frame dimensions.")
+
+        def on_output_scale_changed(value: int) -> None:
+            value_i = int(value)
+            self._set_attr("output_window_scale_percent", value_i)
+            output_scale_label.setText(f"Output Scale: {value_i}%")
+
+        output_scale.valueChanged.connect(on_output_scale_changed)
+
+        output_on_top = QCheckBox("Output Always On Top")
+        output_on_top.setChecked(self._state.output_window_always_on_top)
+        output_on_top.setToolTip("Keep the output window above other windows.")
+        output_on_top.toggled.connect(
+            lambda value: self._set_attr("output_window_always_on_top", bool(value))
+        )
+
+        output_click_through = QCheckBox("Output Click-Through")
+        output_click_through.setChecked(self._state.output_window_click_through)
+        output_click_through.setToolTip("Make the output window ignore mouse input.")
+        output_click_through.toggled.connect(
+            lambda value: self._set_attr("output_window_click_through", bool(value))
+        )
+
         layout.addWidget(grid_container)
+        layout.addWidget(output_resizable)
+        layout.addWidget(output_scale_label)
+        layout.addWidget(output_scale)
+        layout.addWidget(output_on_top)
+        layout.addWidget(output_click_through)
         layout.addWidget(output_button)
         layout.addWidget(self._ui_fps_label)
 

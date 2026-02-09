@@ -108,6 +108,11 @@ class ControlsState:
     debug_output_show_target: bool = False
     debug_output_show_censor_rect: bool = False
 
+    output_window_resizable: bool = True
+    output_window_scale_percent: int = 100
+    output_window_always_on_top: bool = False
+    output_window_click_through: bool = False
+
 
 @dataclass(frozen=True)
 class OverlayFlags:
