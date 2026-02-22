@@ -249,10 +249,10 @@ class AutoframeEffect(Effect):
         state.notes["autoframe_crop_px"] = (int(crop_w), int(crop_h))
         state.notes["autoframe_zoom_actual"] = float(width / max(1.0, crop_w))
         state.notes["autoframe_smart_zoom"] = smart
-        if smart and self._smart_eye_px_sm is not None:
-            state.notes["autoframe_smart_eye_px"] = float(self._smart_eye_px_sm)
         if smart and self._smart_bbox_px_sm is not None:
             state.notes["autoframe_smart_bbox_px"] = float(self._smart_bbox_px_sm)
+        if smart and self._smart_eye_px_sm is not None:
+            state.notes["autoframe_smart_eye_px"] = float(self._smart_eye_px_sm)
         if smart and self._smart_ref_eye_px is not None:
             state.notes["autoframe_smart_ref_eye_px"] = float(self._smart_ref_eye_px)
         if smart and self._smart_ref_bbox_px is not None:

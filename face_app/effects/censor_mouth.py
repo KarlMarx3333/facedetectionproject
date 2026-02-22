@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Optional, Tuple
 
 import numpy as np
@@ -11,11 +12,9 @@ from .utils import apply_effect_in_poly
 from ..core.pipeline_state import PipelineState
 from ..core.pipeline_types import FrameContext, FramePacket
 from ..detection.landmark_indices import (
-    MOUTH_BOTTOM_IDX,
     MOUTH_IDX,
     MOUTH_LEFT_IDX,
     MOUTH_RIGHT_IDX,
-    MOUTH_TOP_IDX,
 )
 from ..detection.types import FaceDetection
 
@@ -99,7 +98,14 @@ def build_mouth_poly(
     packet: FramePacket,
     pad: float,
 ) -> tuple[Optional[np.ndarray], Optional[Tuple[int, int, int, int]]]:
-    anchor_indices = (MOUTH_LEFT_IDX, MOUTH_RIGHT_IDX, MOUTH_TOP_IDX, MOUTH_BOTTOM_IDX)
+    if cv2 is None:
+        return None, None
+
+    points = _map_points(landmarks, MOUTH_IDX, packet)
+    if not points:
+        return None, None
+
+    anchor_indices = (MOUTH_LEFT_IDX, MOUTH_RIGHT_IDX)
     if not all(0 <= idx < len(landmarks) for idx in anchor_indices):
         return build_mouth_poly_from_many_points(landmarks, packet, pad)
 
@@ -109,44 +115,19 @@ def build_mouth_poly(
     right = map_norm_point_to_output_px(
         landmarks[MOUTH_RIGHT_IDX][0], landmarks[MOUTH_RIGHT_IDX][1], packet
     )
-    top = map_norm_point_to_output_px(
-        landmarks[MOUTH_TOP_IDX][0], landmarks[MOUTH_TOP_IDX][1], packet
-    )
-    bottom = map_norm_point_to_output_px(
-        landmarks[MOUTH_BOTTOM_IDX][0], landmarks[MOUTH_BOTTOM_IDX][1], packet
-    )
-    if left is None or right is None or top is None or bottom is None:
+    if left is None or right is None:
         return build_mouth_poly_from_many_points(landmarks, packet, pad)
 
-    x0 = min(left[0], right[0])
-    x1 = max(left[0], right[0])
-    y0 = min(top[1], bottom[1])
-    y1 = max(top[1], bottom[1])
-
-    w = max(1.0, x1 - x0)
-    h = max(1.0, y1 - y0)
-    pad_px = pad * max(w, h)
-    x0 -= pad_px
-    x1 += pad_px
-    y0 -= pad_px
-    y1 += pad_px
-
-    dst_w, dst_h = packet.transform.dst_size
-    if dst_w <= 0 or dst_h <= 0:
+    dx = right[0] - left[0]
+    dy = right[1] - left[1]
+    dist = math.hypot(dx, dy)
+    if dist < 1.0:
         return build_mouth_poly_from_many_points(landmarks, packet, pad)
 
-    x0 = max(0.0, min(float(dst_w - 1), x0))
-    y0 = max(0.0, min(float(dst_h - 1), y0))
-    x1 = max(x0 + 1.0, min(float(dst_w), x1))
-    y1 = max(y0 + 1.0, min(float(dst_h), y1))
-
-    rect_x = int(round(x0))
-    rect_y = int(round(y0))
-    rect_w = max(1, int(round(x1 - x0)))
-    rect_h = max(1, int(round(y1 - y0)))
-    rect = (rect_x, rect_y, rect_w, rect_h)
-    poly = _rect_to_poly(rect)
-    return poly, rect
+    ux = dx / dist
+    uy = dy / dist
+    mid = _mean_point(points)
+    return _build_oriented_mouth_poly(points, mid, ux, uy, pad)
 
 
 def build_mouth_poly_from_many_points(
@@ -154,27 +135,19 @@ def build_mouth_poly_from_many_points(
     packet: FramePacket,
     pad: float,
 ) -> tuple[Optional[np.ndarray], Optional[Tuple[int, int, int, int]]]:
+    if cv2 is None:
+        return None, None
+
     points = _map_points(landmarks, MOUTH_IDX, packet)
     if not points:
         return None, None
 
-    cx, cy = _mean_point(points)
-    dx = [abs(p[0] - cx) for p in points]
-    dy = [abs(p[1] - cy) for p in points]
-    half_w = max(dx) if dx else 0.0
-    half_h = max(dy) if dy else 0.0
+    mid = _mean_point(points)
+    axis = _principal_axis(points)
+    if axis is None:
+        return _fallback_mouth_poly(points, pad)
 
-    max_dim = max(half_w, half_h, 1.0)
-    half_w += pad * max_dim
-    half_h += pad * max_dim
-
-    x0 = int(round(cx - half_w))
-    y0 = int(round(cy - half_h))
-    w = int(round(half_w * 2.0))
-    h = int(round(half_h * 2.0))
-    rect = (x0, y0, w, h)
-    poly = _rect_to_poly(rect)
-    return poly, rect
+    return _build_oriented_mouth_poly(points, mid, axis[0], axis[1], pad)
 
 
 def _map_points(
@@ -195,6 +168,119 @@ def _mean_point(points: list[Tuple[float, float]]) -> Tuple[float, float]:
     sx = sum(p[0] for p in points)
     sy = sum(p[1] for p in points)
     return (sx / len(points), sy / len(points))
+
+
+def _principal_axis(points: list[Tuple[float, float]]) -> Optional[Tuple[float, float]]:
+    if len(points) < 2:
+        return None
+
+    pts = np.asarray(points, dtype=np.float32)
+    centered = pts - np.mean(pts, axis=0, keepdims=True)
+    cov = centered.T @ centered
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    axis = eigvecs[:, int(np.argmax(eigvals))]
+    ux = float(axis[0])
+    uy = float(axis[1])
+    norm = math.hypot(ux, uy)
+    if norm < 1e-6:
+        return _axis_from_farthest_pair(points)
+    return (ux / norm, uy / norm)
+
+
+def _axis_from_farthest_pair(points: list[Tuple[float, float]]) -> Optional[Tuple[float, float]]:
+    if len(points) < 2:
+        return None
+
+    best_dx = 0.0
+    best_dy = 0.0
+    best_d2 = 0.0
+    for i in range(len(points) - 1):
+        x0, y0 = points[i]
+        for j in range(i + 1, len(points)):
+            dx = points[j][0] - x0
+            dy = points[j][1] - y0
+            d2 = dx * dx + dy * dy
+            if d2 > best_d2:
+                best_d2 = d2
+                best_dx = dx
+                best_dy = dy
+
+    if best_d2 < 1.0:
+        return None
+
+    norm = math.hypot(best_dx, best_dy)
+    if norm < 1e-6:
+        return None
+    return (best_dx / norm, best_dy / norm)
+
+
+def _build_oriented_mouth_poly(
+    points: list[Tuple[float, float]],
+    mid: Tuple[float, float],
+    ux: float,
+    uy: float,
+    pad: float,
+) -> tuple[Optional[np.ndarray], Optional[Tuple[int, int, int, int]]]:
+    if cv2 is None:
+        return None, None
+
+    norm = math.hypot(ux, uy)
+    if norm < 1e-6:
+        return _fallback_mouth_poly(points, pad)
+
+    ux /= norm
+    uy /= norm
+    vx, vy = -uy, ux
+
+    half_w = max(abs((p[0] - mid[0]) * ux + (p[1] - mid[1]) * uy) for p in points)
+    half_h = max(abs((p[0] - mid[0]) * vx + (p[1] - mid[1]) * vy) for p in points)
+
+    width = 2.0 * half_w * 1.10
+    height = 2.0 * half_h * 1.35
+
+    width = max(width, 8.0)
+    height = max(height, max(6.0, width * 0.18))
+
+    pad_x = pad * width
+    pad_y = pad * height * 1.2
+    width = max(1.0, width + pad_x * 2.0)
+    height = max(1.0, height + pad_y * 2.0)
+
+    angle_deg = math.degrees(math.atan2(uy, ux))
+    rect = ((float(mid[0]), float(mid[1])), (width, height), angle_deg)
+    box = cv2.boxPoints(rect).astype(np.int32)
+    bbox = cv2.boundingRect(box)
+    return box, bbox
+
+
+def _fallback_mouth_poly(
+    points: list[Tuple[float, float]],
+    pad: float,
+) -> tuple[Optional[np.ndarray], Optional[Tuple[int, int, int, int]]]:
+    if cv2 is None:
+        return None, None
+    if not points:
+        return None, None
+
+    mid = _mean_point(points)
+    pts = np.asarray(points, dtype=np.float32)
+    _, _, w, h = cv2.boundingRect(pts)
+
+    width = max(float(w), 8.0)
+    height = max(float(h), max(6.0, width * 0.18))
+
+    pad_x = pad * width
+    pad_y = pad * height * 1.2
+    width = max(1.0, width + pad_x * 2.0)
+    height = max(1.0, height + pad_y * 2.0)
+
+    rect_x = int(round(mid[0] - width * 0.5))
+    rect_y = int(round(mid[1] - height * 0.5))
+    rect_w = max(1, int(round(width)))
+    rect_h = max(1, int(round(height)))
+    rect = (rect_x, rect_y, rect_w, rect_h)
+    poly = _rect_to_poly(rect)
+    return poly, rect
 
 
 def _rect_to_poly(rect: Tuple[int, int, int, int]) -> np.ndarray:
