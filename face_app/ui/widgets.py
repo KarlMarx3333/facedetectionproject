@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Callable, Optional
 
 import numpy as np
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -14,18 +14,85 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSlider,
     QSizePolicy,
     QSpinBox,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from ..core.frame_pipeline import ControlsState, clone_controls
+from .presets import (
+    DEFAULT_PRESET_NAME,
+    build_effects_subset,
+    load_presets,
+    ordered_preset_names,
+    save_presets,
+)
 from .video_frame_widget import VideoFrameWidget
+
+DEFAULT_CONTROLS = ControlsState()
+
+ALL_CONTROL_ATTRS = list(DEFAULT_CONTROLS.__dict__.keys())
+AUTOFRAME_ATTRS = [name for name in ALL_CONTROL_ATTRS if name.startswith("autoframe_")]
+CENSOR_ATTRS = [name for name in ALL_CONTROL_ATTRS if name.startswith("censor_")]
+TRACKING_ATTRS = [name for name in ALL_CONTROL_ATTRS if name.startswith("tracking_")]
+
+INPUT_ATTRS = [
+    "input_device_index",
+    "input_width",
+    "input_height",
+    "input_fps",
+    "flip_horizontal",
+]
+
+DETECTION_ATTRS = [
+    "detection_enable",
+    "detection_fps",
+    "detection_downscale",
+    "detection_max_faces",
+    "detection_search_enable",
+    "detection_search_after_ms",
+    "detection_search_downscale",
+    "detection_watchdog_enable",
+    "detection_watchdog_restart_ms",
+    "detection_min_face_detection_confidence",
+    "detection_min_face_presence_confidence",
+    "detection_min_tracking_confidence",
+    "detection_assist_enable",
+    "detection_assist_face_detector_min_conf",
+    "detection_assist_roi_pad",
+    "detection_assist_small_face_area",
+    "detection_debug_console",
+    "detection_debug_to_file",
+    "debug_freeze_detection",
+]
+
+DEBUG_ATTRS = [
+    name
+    for name in ALL_CONTROL_ATTRS
+    if name.startswith("debug_show_") or name.startswith("debug_output_")
+] + [
+    "output_window_resizable",
+    "output_window_scale_percent",
+    "output_window_always_on_top",
+    "output_window_click_through",
+]
+
+CATEGORY_ATTRS = {
+    "input": INPUT_ATTRS,
+    "detection": DETECTION_ATTRS,
+    "tracking": TRACKING_ATTRS,
+    "autoframe": AUTOFRAME_ATTRS,
+    "censor": CENSOR_ATTRS,
+    "debug": DEBUG_ATTRS,
+}
 
 
 class PreviewWidget(QWidget):
@@ -43,8 +110,44 @@ class PreviewWidget(QWidget):
     def set_frame(self, frame_bgr: Optional[np.ndarray]) -> None:
         self._viewer.set_frame(frame_bgr)
 
+
+class AdvancedSection(QWidget):
+    """Collapsible Advanced section used inside each category group."""
+
+    def __init__(self, title: str = "Advanced", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        self._toggle = QToolButton(self)
+        self._toggle.setText(title)
+        self._toggle.setCheckable(True)
+        self._toggle.setChecked(False)
+        self._toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self._toggle.setArrowType(Qt.RightArrow)
+        self._toggle.toggled.connect(self._on_toggled)
+
+        self._content = QWidget(self)
+        self._content.setVisible(False)
+        self._content_layout = QVBoxLayout(self._content)
+        self._content_layout.setContentsMargins(12, 0, 0, 0)
+        self._content_layout.setSpacing(6)
+
+        layout.addWidget(self._toggle)
+        layout.addWidget(self._content)
+
+    @property
+    def body_layout(self) -> QVBoxLayout:
+        return self._content_layout
+
+    def _on_toggled(self, checked: bool) -> None:
+        self._toggle.setArrowType(Qt.DownArrow if checked else Qt.RightArrow)
+        self._content.setVisible(checked)
+
+
 class ControlsWidget(QWidget):
-    """Control panel with camera inputs and detection settings."""
+    """Control panel with camera inputs, effects, and debug settings."""
 
     def __init__(
         self,
@@ -58,6 +161,9 @@ class ControlsWidget(QWidget):
     ) -> None:
         super().__init__(parent)
         self._state = ControlsState()
+        if self._state.censor_method == "bar":
+            self._state.censor_method = "solid"
+
         self._on_start_camera = on_start_camera
         self._on_stop_camera = on_stop_camera
         self._on_restart_camera = on_restart_camera
@@ -65,16 +171,10 @@ class ControlsWidget(QWidget):
         self._on_restart_detection = on_restart_detection
         self._on_toggle_output_window = on_toggle_output_window
 
-        root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(0, 0, 0, 0)
+        self._ui_widgets: dict[str, QWidget] = {}
+        self._ui_setters: dict[str, Callable[[object], None]] = {}
 
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.NoFrame)
-        root_layout.addWidget(scroll)
-
-        content = QWidget(scroll)
-        scroll.setWidget(content)
+        self._camera_running = False
 
         self._ui_fps_label = QLabel("UI FPS: --")
         self._camera_status_label = QLabel("Camera: idle")
@@ -82,7 +182,7 @@ class ControlsWidget(QWidget):
         self._detection_status_label = QLabel("Detection: idle")
         self._detection_status_label.setWordWrap(True)
 
-        self._resolution_presets = {
+        self._resolution_presets: dict[str, tuple[int, int]] = {
             "640x480": (640, 480),
             "1280x720": (1280, 720),
         }
@@ -97,7 +197,32 @@ class ControlsWidget(QWidget):
             "0.5x": 0.5,
         }
 
+        self._presets, preset_error = load_presets(DEFAULT_CONTROLS)
+        self._preset_error = preset_error
+        self._preset_combo: Optional[QComboBox] = None
+        self._preset_status_label: Optional[QLabel] = None
+        self._preset_apply_button: Optional[QPushButton] = None
+        self._preset_save_button: Optional[QPushButton] = None
+        self._preset_save_as_button: Optional[QPushButton] = None
+        self._preset_delete_button: Optional[QPushButton] = None
+
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        root_layout.addWidget(scroll)
+
+        content = QWidget(scroll)
+        scroll.setWidget(content)
+
         layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+
+        layout.addWidget(self._build_global_actions_row())
+        layout.addWidget(self._build_presets_group())
         layout.addWidget(self._build_input_group())
         layout.addWidget(self._build_detection_group())
         layout.addWidget(self._build_tracking_group())
@@ -106,7 +231,7 @@ class ControlsWidget(QWidget):
         layout.addWidget(self._build_debug_group())
         layout.addStretch(1)
 
-        self.setMinimumWidth(320)
+        self.setMinimumWidth(340)
 
     def get_controls_snapshot(self) -> ControlsState:
         return clone_controls(self._state)
@@ -116,537 +241,907 @@ class ControlsWidget(QWidget):
 
     def set_camera_status(self, text: str) -> None:
         self._camera_status_label.setText(text)
+        self._camera_running = text.strip().lower().startswith("camera running")
 
     def set_detection_status(self, text: str) -> None:
         self._detection_status_label.setText(text)
 
-    def _set_attr(self, name: str, value) -> None:
+    def _set_attr(self, name: str, value: object) -> None:
         setattr(self._state, name, value)
 
-    def _build_input_group(self) -> QGroupBox:
-        group = QGroupBox("Input")
-        layout = QFormLayout(group)
+    def _register_binding(
+        self,
+        attr: str,
+        widget: QWidget,
+        setter: Callable[[object], None],
+    ) -> None:
+        self._ui_widgets[attr] = widget
+        self._ui_setters[attr] = setter
 
-        device_combo = QComboBox()
-        device_combo.addItems([str(i) for i in range(6)])
-        device_combo.setCurrentText(str(self._state.input_device_index))
-        device_combo.currentTextChanged.connect(
-            lambda value: self._set_attr("input_device_index", int(value))
-        )
+    def _bind_checkbox(
+        self,
+        attr: str,
+        checkbox: QCheckBox,
+        on_change: Optional[Callable[[bool], None]] = None,
+    ) -> None:
+        checkbox.setChecked(bool(getattr(self._state, attr)))
 
-        resolution_combo = QComboBox()
+        def handle(value: bool, name: str = attr) -> None:
+            self._set_attr(name, bool(value))
+            if on_change is not None:
+                on_change(bool(value))
+
+        checkbox.toggled.connect(handle)
+        self._register_binding(attr, checkbox, lambda value, box=checkbox: box.setChecked(bool(value)))
+
+    def _bind_spin_int(
+        self,
+        attr: str,
+        spinbox: QSpinBox,
+        on_change: Optional[Callable[[int], None]] = None,
+    ) -> None:
+        spinbox.setValue(int(getattr(self._state, attr)))
+
+        def handle(value: int, name: str = attr) -> None:
+            value_i = int(value)
+            self._set_attr(name, value_i)
+            if on_change is not None:
+                on_change(value_i)
+
+        spinbox.valueChanged.connect(handle)
+        self._register_binding(attr, spinbox, lambda value, box=spinbox: box.setValue(int(value)))
+
+    def _bind_spin_float(
+        self,
+        attr: str,
+        spinbox: QDoubleSpinBox,
+        on_change: Optional[Callable[[float], None]] = None,
+    ) -> None:
+        spinbox.setValue(float(getattr(self._state, attr)))
+
+        def handle(value: float, name: str = attr) -> None:
+            value_f = float(value)
+            self._set_attr(name, value_f)
+            if on_change is not None:
+                on_change(value_f)
+
+        spinbox.valueChanged.connect(handle)
+        self._register_binding(attr, spinbox, lambda value, box=spinbox: box.setValue(float(value)))
+
+    def _bind_combo_text(
+        self,
+        attr: str,
+        combo: QComboBox,
+        on_change: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self._set_combo_text(combo, str(getattr(self._state, attr)))
+
+        def handle(value: str, name: str = attr) -> None:
+            value_s = str(value)
+            self._set_attr(name, value_s)
+            if on_change is not None:
+                on_change(value_s)
+
+        combo.currentTextChanged.connect(handle)
+        self._register_binding(attr, combo, lambda value, box=combo: self._set_combo_text(box, str(value)))
+
+    def _bind_combo_map(self, attr: str, combo: QComboBox, mapping: dict[str, object]) -> None:
+        combo.clear()
+        for label in mapping.keys():
+            combo.addItem(label)
+
+        def handle(label: str, name: str = attr) -> None:
+            if label not in mapping:
+                return
+            self._set_attr(name, mapping[label])
+
+        combo.currentTextChanged.connect(handle)
+
+        def setter(value: object, box: QComboBox = combo) -> None:
+            label = self._label_for_mapped_value(value, mapping)
+            if label is None and mapping:
+                label = next(iter(mapping.keys()))
+            if label is not None:
+                self._set_combo_text(box, label)
+
+        self._register_binding(attr, combo, setter)
+        setter(getattr(self._state, attr))
+
+    def _bind_resolution_combo(self, combo: QComboBox) -> None:
+        combo.clear()
         for label in self._resolution_presets.keys():
-            resolution_combo.addItem(label)
-        current_label = f"{self._state.input_width}x{self._state.input_height}"
-        if current_label in self._resolution_presets:
-            resolution_combo.setCurrentText(current_label)
+            combo.addItem(label)
+
+        def on_resolution_changed(label: str) -> None:
+            size = self._resolution_presets.get(label)
+            if size is None:
+                return
+            self._set_attr("input_width", int(size[0]))
+            self._set_attr("input_height", int(size[1]))
+
+        combo.currentTextChanged.connect(on_resolution_changed)
+
+        def sync_from_state(_: object) -> None:
+            width = int(getattr(self._state, "input_width"))
+            height = int(getattr(self._state, "input_height"))
+            label = f"{width}x{height}"
+            if label not in self._resolution_presets:
+                self._resolution_presets[label] = (width, height)
+                combo.addItem(label)
+            self._set_combo_text(combo, label)
+
+        self._register_binding("input_width", combo, sync_from_state)
+        self._register_binding("input_height", combo, sync_from_state)
+        sync_from_state(None)
+
+    def _bind_output_scale(self, slider: QSlider, label: QLabel) -> None:
+        attr = "output_window_scale_percent"
+
+        def handle(value: int) -> None:
+            value_i = int(value)
+            self._set_attr(attr, value_i)
+            label.setText(f"Output Scale: {value_i}%")
+
+        slider.valueChanged.connect(handle)
+
+        def setter(value: object) -> None:
+            value_i = int(value)
+            slider.setValue(value_i)
+            label.setText(f"Output Scale: {value_i}%")
+
+        self._register_binding(attr, slider, setter)
+        setter(getattr(self._state, attr))
+
+    def _apply_state_to_ui(self, state: ControlsState, attrs: Optional[list[str]] = None) -> None:
+        if attrs is None:
+            attrs_to_apply = list(self._ui_setters.keys())
         else:
-            resolution_combo.setCurrentIndex(0)
-            self._apply_resolution(resolution_combo.currentText())
-        resolution_combo.currentTextChanged.connect(self._apply_resolution)
+            attrs_to_apply = [attr for attr in attrs if attr in self._ui_setters]
 
-        fps_combo = QComboBox()
-        fps_combo.addItems(["30", "60"])
-        fps_combo.setCurrentText(str(self._state.input_fps))
-        fps_combo.currentTextChanged.connect(lambda value: self._set_attr("input_fps", int(value)))
+        if not attrs_to_apply:
+            return
 
-        flip = QCheckBox("Flip Horizontal")
-        flip.setChecked(self._state.flip_horizontal)
-        flip.toggled.connect(lambda value: self._set_attr("flip_horizontal", bool(value)))
+        blockers: list[QSignalBlocker] = []
+        seen_widgets: set[int] = set()
+        for attr in attrs_to_apply:
+            widget = self._ui_widgets.get(attr)
+            if widget is None:
+                continue
+            wid = id(widget)
+            if wid in seen_widgets:
+                continue
+            seen_widgets.add(wid)
+            blockers.append(QSignalBlocker(widget))
 
-        button_row = QWidget()
+        for attr in attrs_to_apply:
+            setter = self._ui_setters.get(attr)
+            if setter is None:
+                continue
+            setter(getattr(state, attr))
+
+    def _set_state_and_refresh(self, new_state: ControlsState) -> None:
+        self._state = clone_controls(new_state)
+        self._apply_state_to_ui(self._state)
+
+    def _set_state_attrs(self, updates: dict[str, object]) -> list[str]:
+        if not updates:
+            return []
+
+        new_state = clone_controls(self._state)
+        changed: list[str] = []
+        for attr, value in updates.items():
+            if not hasattr(new_state, attr):
+                continue
+            if getattr(new_state, attr) != value:
+                changed.append(attr)
+            setattr(new_state, attr, value)
+
+        self._state = new_state
+        if changed:
+            self._apply_state_to_ui(self._state, changed)
+        return changed
+
+    def _build_global_actions_row(self) -> QWidget:
+        row_widget = QWidget(self)
+        row = QHBoxLayout(row_widget)
+        row.setContentsMargins(2, 0, 2, 0)
+        row.setSpacing(8)
+
+        hint = QLabel("Quick Actions")
+        hint.setStyleSheet("font-weight: 600;")
+
+        restore_button = QPushButton("Restore Defaults")
+        restore_button.setToolTip("Reset all controls to their default values.")
+        restore_button.clicked.connect(self._handle_restore_all)
+
+        row.addWidget(hint)
+        row.addStretch(1)
+        row.addWidget(restore_button)
+        return row_widget
+
+    def _handle_restore_all(self) -> None:
+        reply = QMessageBox.question(
+            self,
+            "Restore Defaults",
+            "Reset all controls to their default values?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        self._set_state_and_refresh(clone_controls(DEFAULT_CONTROLS))
+        snapshot = self.get_controls_snapshot()
+
+        if self._camera_running and self._on_restart_camera:
+            self._on_restart_camera(snapshot)
+        elif snapshot.detection_enable and self._on_restart_detection:
+            self._on_restart_detection(snapshot)
+
+    def _handle_restore_category(self, category: str) -> None:
+        attrs = CATEGORY_ATTRS.get(category, [])
+        if not attrs:
+            return
+
+        defaults = {attr: getattr(DEFAULT_CONTROLS, attr) for attr in attrs}
+        self._set_state_attrs(defaults)
+        snapshot = self.get_controls_snapshot()
+
+        if category == "input" and self._camera_running and self._on_restart_camera:
+            self._on_restart_camera(snapshot)
+        elif category == "detection" and snapshot.detection_enable and self._on_restart_detection:
+            self._on_restart_detection(snapshot)
+
+    def _build_presets_group(self) -> QGroupBox:
+        group = QGroupBox("Presets")
+        layout = QVBoxLayout(group)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        row = QWidget(group)
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(6)
+
+        self._preset_combo = QComboBox(row)
+
+        self._preset_apply_button = QPushButton("Apply", row)
+        self._preset_apply_button.clicked.connect(self._handle_apply_preset)
+
+        self._preset_save_button = QPushButton("Save", row)
+        self._preset_save_button.clicked.connect(self._handle_save_preset)
+
+        self._preset_save_as_button = QPushButton("Save As...", row)
+        self._preset_save_as_button.clicked.connect(self._handle_save_as_preset)
+
+        self._preset_delete_button = QPushButton("Delete", row)
+        self._preset_delete_button.clicked.connect(self._handle_delete_preset)
+
+        row_layout.addWidget(self._preset_combo, 2)
+        row_layout.addWidget(self._preset_apply_button)
+        row_layout.addWidget(self._preset_save_button)
+        row_layout.addWidget(self._preset_save_as_button)
+        row_layout.addWidget(self._preset_delete_button)
+
+        help_label = QLabel("Presets affect Auto-frame + Censor only.")
+        help_label.setWordWrap(True)
+
+        self._preset_status_label = QLabel("")
+        self._preset_status_label.setWordWrap(True)
+
+        layout.addWidget(row)
+        layout.addWidget(help_label)
+        layout.addWidget(self._preset_status_label)
+
+        self._refresh_preset_combo(DEFAULT_PRESET_NAME)
+        if self._preset_combo is not None:
+            self._preset_combo.currentTextChanged.connect(self._on_preset_changed)
+
+        if self._preset_error:
+            self._set_preset_status(self._preset_error, error=True)
+
+        return group
+
+    def _on_preset_changed(self, _: str) -> None:
+        self._update_preset_buttons()
+
+    def _refresh_preset_combo(self, selected_name: Optional[str] = None) -> None:
+        if self._preset_combo is None:
+            return
+
+        names = ordered_preset_names(self._presets)
+        target = selected_name or self._preset_combo.currentText()
+        with QSignalBlocker(self._preset_combo):
+            self._preset_combo.clear()
+            self._preset_combo.addItems(names)
+            if target in names:
+                self._preset_combo.setCurrentText(target)
+            elif DEFAULT_PRESET_NAME in names:
+                self._preset_combo.setCurrentText(DEFAULT_PRESET_NAME)
+            elif names:
+                self._preset_combo.setCurrentIndex(0)
+
+        self._update_preset_buttons()
+
+    def _selected_preset_name(self) -> Optional[str]:
+        if self._preset_combo is None:
+            return None
+        name = self._preset_combo.currentText().strip()
+        if not name:
+            return None
+        return name
+
+    def _update_preset_buttons(self) -> None:
+        name = self._selected_preset_name()
+        exists = bool(name and name in self._presets)
+        protected = name == DEFAULT_PRESET_NAME
+
+        if self._preset_apply_button is not None:
+            self._preset_apply_button.setEnabled(exists)
+        if self._preset_save_button is not None:
+            self._preset_save_button.setEnabled(exists and not protected)
+            self._preset_save_button.setToolTip(
+                "Overwrite the selected preset." if not protected else "Default preset is protected."
+            )
+        if self._preset_save_as_button is not None:
+            self._preset_save_as_button.setEnabled(True)
+        if self._preset_delete_button is not None:
+            self._preset_delete_button.setEnabled(exists and not protected)
+            self._preset_delete_button.setToolTip(
+                "Delete selected preset." if not protected else "Default preset cannot be deleted."
+            )
+
+    def _set_preset_status(self, text: str, error: bool = False) -> None:
+        if self._preset_status_label is None:
+            return
+        if error:
+            self._preset_status_label.setStyleSheet("color: #b00020;")
+        else:
+            self._preset_status_label.setStyleSheet("")
+        self._preset_status_label.setText(text)
+
+    def _handle_apply_preset(self) -> None:
+        name = self._selected_preset_name()
+        if name is None:
+            self._set_preset_status("Select a preset first.", error=True)
+            return
+
+        preset = self._presets.get(name)
+        if preset is None:
+            self._set_preset_status(f"Preset '{name}' was not found.", error=True)
+            return
+
+        changed = self._set_state_attrs(dict(preset))
+        if changed:
+            self._set_preset_status(f"Applied preset '{name}'.")
+        else:
+            self._set_preset_status(f"Preset '{name}' is already active.")
+
+    def _handle_save_preset(self) -> None:
+        name = self._selected_preset_name()
+        if name is None:
+            self._set_preset_status("Select a preset first.", error=True)
+            return
+        if name == DEFAULT_PRESET_NAME:
+            self._set_preset_status("Default preset is protected. Use Save As...", error=True)
+            return
+
+        self._presets[name] = build_effects_subset(self._state)
+        error = save_presets(self._presets, default_state=DEFAULT_CONTROLS)
+        if error:
+            self._set_preset_status(f"Could not save preset file: {error}", error=True)
+            return
+
+        self._set_preset_status(f"Saved preset '{name}'.")
+
+    def _handle_save_as_preset(self) -> None:
+        name, accepted = QInputDialog.getText(self, "Save Preset As", "Preset name:")
+        if not accepted:
+            return
+
+        name = name.strip()
+        if not name:
+            self._set_preset_status("Preset name cannot be empty.", error=True)
+            return
+        if name in self._presets:
+            self._set_preset_status(f"Preset '{name}' already exists.", error=True)
+            return
+
+        self._presets[name] = build_effects_subset(self._state)
+        error = save_presets(self._presets, default_state=DEFAULT_CONTROLS)
+        if error:
+            self._set_preset_status(f"Could not save preset file: {error}", error=True)
+            return
+
+        self._refresh_preset_combo(name)
+        self._set_preset_status(f"Saved preset '{name}'.")
+
+    def _handle_delete_preset(self) -> None:
+        name = self._selected_preset_name()
+        if name is None:
+            self._set_preset_status("Select a preset first.", error=True)
+            return
+        if name == DEFAULT_PRESET_NAME:
+            self._set_preset_status("Default preset cannot be deleted.", error=True)
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "Delete Preset",
+            f"Delete preset '{name}'?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        self._presets.pop(name, None)
+        error = save_presets(self._presets, default_state=DEFAULT_CONTROLS)
+        if error:
+            self._set_preset_status(f"Could not save preset file: {error}", error=True)
+            return
+
+        self._refresh_preset_combo(DEFAULT_PRESET_NAME)
+        self._set_preset_status(f"Deleted preset '{name}'.")
+
+    def _create_category_group(self, title: str, category: str) -> tuple[QGroupBox, QVBoxLayout]:
+        group = QGroupBox()
+        outer = QVBoxLayout(group)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+
+        title_label = QLabel(title)
+        title_label.setStyleSheet("font-weight: 600;")
+
+        restore_button = QPushButton("Restore")
+        restore_button.setToolTip(f"Restore {title} settings to defaults.")
+        restore_button.clicked.connect(lambda _=False, key=category: self._handle_restore_category(key))
+
+        header.addWidget(title_label)
+        header.addStretch(1)
+        header.addWidget(restore_button)
+
+        outer.addLayout(header)
+        return group, outer
+
+    def _new_form_layout(self, parent: QWidget) -> QFormLayout:
+        form = QFormLayout(parent)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(6)
+        return form
+
+    def _build_input_group(self) -> QGroupBox:
+        group, outer = self._create_category_group("Input", "input")
+
+        basic_widget = QWidget(group)
+        basic = self._new_form_layout(basic_widget)
+
+        device_combo = QComboBox(basic_widget)
+        device_options = {str(i): i for i in range(6)}
+        self._bind_combo_map("input_device_index", device_combo, device_options)
+
+        resolution_combo = QComboBox(basic_widget)
+        self._bind_resolution_combo(resolution_combo)
+
+        fps_combo = QComboBox(basic_widget)
+        fps_options = {"30": 30, "60": 60}
+        current_fps = int(getattr(self._state, "input_fps"))
+        if str(current_fps) not in fps_options:
+            fps_options[str(current_fps)] = current_fps
+        self._bind_combo_map("input_fps", fps_combo, fps_options)
+
+        flip = QCheckBox("Flip Horizontal", basic_widget)
+        self._bind_checkbox("flip_horizontal", flip)
+
+        button_row = QWidget(basic_widget)
         button_layout = QHBoxLayout(button_row)
         button_layout.setContentsMargins(0, 0, 0, 0)
+        button_layout.setSpacing(6)
 
-        start_button = QPushButton("Start")
+        start_button = QPushButton("Start", button_row)
         start_button.clicked.connect(self._handle_start)
-        stop_button = QPushButton("Stop")
+        stop_button = QPushButton("Stop", button_row)
         stop_button.clicked.connect(self._handle_stop)
-        restart_button = QPushButton("Restart")
+        restart_button = QPushButton("Restart", button_row)
         restart_button.clicked.connect(self._handle_restart)
 
         button_layout.addWidget(start_button)
         button_layout.addWidget(stop_button)
         button_layout.addWidget(restart_button)
 
-        layout.addRow("Device", device_combo)
-        layout.addRow("Resolution", resolution_combo)
-        layout.addRow("FPS", fps_combo)
-        layout.addRow("", flip)
-        layout.addRow("", button_row)
-        layout.addRow("Status", self._camera_status_label)
+        basic.addRow("Device", device_combo)
+        basic.addRow("Resolution", resolution_combo)
+        basic.addRow("FPS", fps_combo)
+        basic.addRow("", flip)
+        basic.addRow("", button_row)
+        basic.addRow("Status", self._camera_status_label)
+
+        outer.addWidget(basic_widget)
+
+        advanced = AdvancedSection(parent=group)
+        placeholder = QLabel("No advanced input options yet.", advanced)
+        placeholder.setStyleSheet("color: #666;")
+        advanced.body_layout.addWidget(placeholder)
+        outer.addWidget(advanced)
 
         return group
 
     def _build_detection_group(self) -> QGroupBox:
-        group = QGroupBox("Detection")
-        layout = QFormLayout(group)
+        group, outer = self._create_category_group("Detection", "detection")
 
-        enable = QCheckBox("Enable")
-        enable.setChecked(self._state.detection_enable)
-        enable.toggled.connect(self._handle_detection_toggle)
+        basic_widget = QWidget(group)
+        basic = self._new_form_layout(basic_widget)
 
-        fps = QSpinBox()
+        enable = QCheckBox("Enable", basic_widget)
+        self._bind_checkbox("detection_enable", enable, on_change=self._handle_detection_toggle)
+
+        fps = QSpinBox(basic_widget)
         fps.setRange(5, 60)
-        fps.setValue(self._state.detection_fps)
-        fps.valueChanged.connect(lambda value: self._set_attr("detection_fps", int(value)))
+        self._bind_spin_int("detection_fps", fps)
 
-        downscale = QComboBox()
-        for label in self._downscale_presets.keys():
-            downscale.addItem(label)
-        chosen_label = None
-        for label, value in self._downscale_presets.items():
-            if float(value) == float(self._state.detection_downscale):
-                chosen_label = label
-                break
-        if chosen_label is None:
-            chosen_label = "1.0x"
-            downscale.setCurrentText(chosen_label)
-            self._apply_downscale(chosen_label)
-        else:
-            downscale.setCurrentText(chosen_label)
-        downscale.currentTextChanged.connect(self._apply_downscale)
+        downscale = QComboBox(basic_widget)
+        self._bind_combo_map("detection_downscale", downscale, self._downscale_presets)
 
-        max_faces = QSpinBox()
+        max_faces = QSpinBox(basic_widget)
         max_faces.setRange(1, 4)
-        max_faces.setValue(self._state.detection_max_faces)
-        max_faces.valueChanged.connect(lambda value: self._set_attr("detection_max_faces", int(value)))
+        self._bind_spin_int("detection_max_faces", max_faces)
 
-        search_enable = QCheckBox("Search Mode")
-        search_enable.setChecked(self._state.detection_search_enable)
-        search_enable.toggled.connect(lambda value: self._set_attr("detection_search_enable", bool(value)))
+        restart_button = QPushButton("Restart Detection", basic_widget)
+        restart_button.clicked.connect(self._handle_restart_detection)
 
-        search_after = QSpinBox()
+        basic.addRow("", enable)
+        basic.addRow("FPS", fps)
+        basic.addRow("Downscale", downscale)
+        basic.addRow("Max Faces", max_faces)
+        basic.addRow("", restart_button)
+        basic.addRow("Status", self._detection_status_label)
+
+        outer.addWidget(basic_widget)
+
+        advanced = AdvancedSection(parent=group)
+        adv_widget = QWidget(advanced)
+        adv = self._new_form_layout(adv_widget)
+
+        search_enable = QCheckBox("Search Mode", adv_widget)
+        self._bind_checkbox("detection_search_enable", search_enable)
+
+        search_after = QSpinBox(adv_widget)
         search_after.setRange(100, 5000)
         search_after.setSingleStep(100)
-        search_after.setValue(self._state.detection_search_after_ms)
-        search_after.valueChanged.connect(
-            lambda value: self._set_attr("detection_search_after_ms", int(value))
+        self._bind_spin_int("detection_search_after_ms", search_after)
+
+        search_downscale = QComboBox(adv_widget)
+        self._bind_combo_map(
+            "detection_search_downscale",
+            search_downscale,
+            self._search_downscale_presets,
         )
 
-        search_downscale = QComboBox()
-        for label in self._search_downscale_presets.keys():
-            search_downscale.addItem(label)
-        search_label = None
-        for label, value in self._search_downscale_presets.items():
-            if float(value) == float(self._state.detection_search_downscale):
-                search_label = label
-                break
-        if search_label is None:
-            search_label = "1.0x"
-            search_downscale.setCurrentText(search_label)
-            self._apply_search_downscale(search_label)
-        else:
-            search_downscale.setCurrentText(search_label)
-        search_downscale.currentTextChanged.connect(self._apply_search_downscale)
+        assist_enable = QCheckBox("Reacquire Assist", adv_widget)
+        self._bind_checkbox("detection_assist_enable", assist_enable)
 
-        assist_enable = QCheckBox("Reacquire Assist")
-        assist_enable.setChecked(self._state.detection_assist_enable)
-        assist_enable.toggled.connect(
-            lambda value: self._set_attr("detection_assist_enable", bool(value))
-        )
-
-        assist_pad = QDoubleSpinBox()
+        assist_pad = QDoubleSpinBox(adv_widget)
         assist_pad.setRange(0.0, 1.0)
         assist_pad.setSingleStep(0.05)
         assist_pad.setDecimals(2)
-        assist_pad.setValue(self._state.detection_assist_roi_pad)
-        assist_pad.valueChanged.connect(
-            lambda value: self._set_attr("detection_assist_roi_pad", float(value))
-        )
+        self._bind_spin_float("detection_assist_roi_pad", assist_pad)
 
-        assist_min_conf = QDoubleSpinBox()
+        assist_min_conf = QDoubleSpinBox(adv_widget)
         assist_min_conf.setRange(0.0, 1.0)
         assist_min_conf.setSingleStep(0.05)
         assist_min_conf.setDecimals(2)
-        assist_min_conf.setValue(self._state.detection_assist_face_detector_min_conf)
-        assist_min_conf.valueChanged.connect(
-            lambda value: self._set_attr("detection_assist_face_detector_min_conf", float(value))
-        )
+        self._bind_spin_float("detection_assist_face_detector_min_conf", assist_min_conf)
 
-        assist_small_area = QDoubleSpinBox()
+        assist_small_area = QDoubleSpinBox(adv_widget)
         assist_small_area.setRange(0.0, 0.2)
         assist_small_area.setSingleStep(0.005)
         assist_small_area.setDecimals(3)
-        assist_small_area.setValue(self._state.detection_assist_small_face_area)
         assist_small_area.setToolTip(
             "If face bbox area is below this, keep assist active even when tracking."
         )
-        assist_small_area.valueChanged.connect(
-            lambda value: self._set_attr("detection_assist_small_face_area", float(value))
-        )
+        self._bind_spin_float("detection_assist_small_face_area", assist_small_area)
 
-        watchdog_enable = QCheckBox("Watchdog Restart")
-        watchdog_enable.setChecked(self._state.detection_watchdog_enable)
-        watchdog_enable.toggled.connect(lambda value: self._set_attr("detection_watchdog_enable", bool(value)))
+        watchdog_enable = QCheckBox("Watchdog Restart", adv_widget)
+        self._bind_checkbox("detection_watchdog_enable", watchdog_enable)
 
-        watchdog_ms = QSpinBox()
+        watchdog_ms = QSpinBox(adv_widget)
         watchdog_ms.setRange(1000, 20000)
         watchdog_ms.setSingleStep(500)
-        watchdog_ms.setValue(self._state.detection_watchdog_restart_ms)
-        watchdog_ms.valueChanged.connect(
-            lambda value: self._set_attr("detection_watchdog_restart_ms", int(value))
-        )
+        self._bind_spin_int("detection_watchdog_restart_ms", watchdog_ms)
 
-        min_detect = QDoubleSpinBox()
+        min_detect = QDoubleSpinBox(adv_widget)
         min_detect.setRange(0.0, 1.0)
         min_detect.setSingleStep(0.05)
         min_detect.setDecimals(2)
-        min_detect.setValue(self._state.detection_min_face_detection_confidence)
-        min_detect.valueChanged.connect(
-            lambda value: self._set_attr("detection_min_face_detection_confidence", float(value))
-        )
+        self._bind_spin_float("detection_min_face_detection_confidence", min_detect)
 
-        min_presence = QDoubleSpinBox()
+        min_presence = QDoubleSpinBox(adv_widget)
         min_presence.setRange(0.0, 1.0)
         min_presence.setSingleStep(0.05)
         min_presence.setDecimals(2)
-        min_presence.setValue(self._state.detection_min_face_presence_confidence)
-        min_presence.valueChanged.connect(
-            lambda value: self._set_attr("detection_min_face_presence_confidence", float(value))
-        )
+        self._bind_spin_float("detection_min_face_presence_confidence", min_presence)
 
-        min_tracking = QDoubleSpinBox()
+        min_tracking = QDoubleSpinBox(adv_widget)
         min_tracking.setRange(0.0, 1.0)
         min_tracking.setSingleStep(0.05)
         min_tracking.setDecimals(2)
-        min_tracking.setValue(self._state.detection_min_tracking_confidence)
-        min_tracking.valueChanged.connect(
-            lambda value: self._set_attr("detection_min_tracking_confidence", float(value))
-        )
+        self._bind_spin_float("detection_min_tracking_confidence", min_tracking)
 
-        debug_console = QCheckBox("Console Debug")
-        debug_console.setChecked(self._state.detection_debug_console)
-        debug_console.toggled.connect(
-            lambda value: self._set_attr("detection_debug_console", bool(value))
-        )
+        debug_console = QCheckBox("Console Debug", adv_widget)
+        self._bind_checkbox("detection_debug_console", debug_console)
 
-        debug_to_file = QCheckBox("Debug to File")
-        debug_to_file.setChecked(self._state.detection_debug_to_file)
-        debug_to_file.toggled.connect(
-            lambda value: self._set_attr("detection_debug_to_file", bool(value))
-        )
+        debug_to_file = QCheckBox("Debug to File", adv_widget)
+        self._bind_checkbox("detection_debug_to_file", debug_to_file)
 
-        freeze = QCheckBox("Freeze Detection")
-        freeze.setChecked(self._state.debug_freeze_detection)
-        freeze.toggled.connect(lambda value: self._set_attr("debug_freeze_detection", bool(value)))
+        freeze = QCheckBox("Freeze Detection", adv_widget)
+        self._bind_checkbox("debug_freeze_detection", freeze)
 
-        restart_button = QPushButton("Restart Detection")
-        restart_button.clicked.connect(self._handle_restart_detection)
+        adv.addRow("", search_enable)
+        adv.addRow("Search After (ms)", search_after)
+        adv.addRow("Search Downscale", search_downscale)
+        adv.addRow("", assist_enable)
+        adv.addRow("Assist ROI Pad", assist_pad)
+        adv.addRow("Assist Min Conf", assist_min_conf)
+        adv.addRow("Assist Small Face Area", assist_small_area)
+        adv.addRow("", watchdog_enable)
+        adv.addRow("Watchdog (ms)", watchdog_ms)
+        adv.addRow("Min Detect", min_detect)
+        adv.addRow("Min Presence", min_presence)
+        adv.addRow("Min Track", min_tracking)
+        adv.addRow("", debug_console)
+        adv.addRow("", debug_to_file)
+        adv.addRow("", freeze)
 
-        layout.addRow("", enable)
-        layout.addRow("FPS", fps)
-        layout.addRow("Downscale", downscale)
-        layout.addRow("Max Faces", max_faces)
-        layout.addRow("", search_enable)
-        layout.addRow("Search After (ms)", search_after)
-        layout.addRow("Search Downscale", search_downscale)
-        layout.addRow("", assist_enable)
-        layout.addRow("Assist ROI Pad", assist_pad)
-        layout.addRow("Assist Min Conf", assist_min_conf)
-        layout.addRow("Assist Small Face Area", assist_small_area)
-        layout.addRow("", watchdog_enable)
-        layout.addRow("Watchdog (ms)", watchdog_ms)
-        layout.addRow("Min Detect", min_detect)
-        layout.addRow("Min Presence", min_presence)
-        layout.addRow("Min Track", min_tracking)
-        layout.addRow("", debug_console)
-        layout.addRow("", debug_to_file)
-        layout.addRow("", freeze)
-        layout.addRow("", restart_button)
-        layout.addRow("Status", self._detection_status_label)
+        advanced.body_layout.addWidget(adv_widget)
+        outer.addWidget(advanced)
 
         return group
 
     def _build_tracking_group(self) -> QGroupBox:
-        group = QGroupBox("Tracking")
-        layout = QFormLayout(group)
+        group, outer = self._create_category_group("Tracking", "tracking")
 
-        enable = QCheckBox("Enable")
-        enable.setChecked(self._state.tracking_enable)
-        enable.toggled.connect(lambda value: self._set_attr("tracking_enable", bool(value)))
+        basic_widget = QWidget(group)
+        basic = self._new_form_layout(basic_widget)
 
-        grace = QSpinBox()
-        grace.setRange(0, 2000)
-        grace.setValue(self._state.tracking_grace_ms)
-        grace.valueChanged.connect(lambda value: self._set_attr("tracking_grace_ms", int(value)))
+        enable = QCheckBox("Enable", basic_widget)
+        self._bind_checkbox("tracking_enable", enable)
 
-        max_age = QSpinBox()
-        max_age.setRange(200, 5000)
-        max_age.setSingleStep(100)
-        max_age.setValue(self._state.tracking_max_detection_age_ms)
-        max_age.valueChanged.connect(
-            lambda value: self._set_attr("tracking_max_detection_age_ms", int(value))
-        )
-
-        reacquire = QSpinBox()
-        reacquire.setRange(0, 10000)
-        reacquire.setSingleStep(250)
-        reacquire.setValue(self._state.tracking_reacquire_anchor_ms)
-        reacquire.valueChanged.connect(
-            lambda value: self._set_attr("tracking_reacquire_anchor_ms", int(value))
-        )
-
-        smooth_k = QDoubleSpinBox()
+        smooth_k = QDoubleSpinBox(basic_widget)
         smooth_k.setRange(1.0, 30.0)
         smooth_k.setSingleStep(0.5)
         smooth_k.setDecimals(1)
-        smooth_k.setValue(self._state.tracking_smooth_k)
-        smooth_k.valueChanged.connect(lambda value: self._set_attr("tracking_smooth_k", float(value)))
+        self._bind_spin_float("tracking_smooth_k", smooth_k)
 
-        max_speed = QDoubleSpinBox()
+        max_speed = QDoubleSpinBox(basic_widget)
         max_speed.setRange(0.1, 5.0)
         max_speed.setSingleStep(0.1)
         max_speed.setDecimals(2)
-        max_speed.setValue(self._state.tracking_max_speed)
-        max_speed.valueChanged.connect(lambda value: self._set_attr("tracking_max_speed", float(value)))
+        self._bind_spin_float("tracking_max_speed", max_speed)
 
-        region_pad = QDoubleSpinBox()
+        region_pad = QDoubleSpinBox(basic_widget)
         region_pad.setRange(0.0, 0.25)
         region_pad.setSingleStep(0.01)
         region_pad.setDecimals(2)
-        region_pad.setValue(self._state.tracking_region_pad)
-        region_pad.valueChanged.connect(lambda value: self._set_attr("tracking_region_pad", float(value)))
+        self._bind_spin_float("tracking_region_pad", region_pad)
 
-        deadzone = QDoubleSpinBox()
+        deadzone = QDoubleSpinBox(basic_widget)
         deadzone.setRange(0.0, 0.25)
         deadzone.setSingleStep(0.005)
         deadzone.setDecimals(3)
-        deadzone.setValue(self._state.tracking_deadzone)
-        deadzone.valueChanged.connect(lambda value: self._set_attr("tracking_deadzone", float(value)))
+        self._bind_spin_float("tracking_deadzone", deadzone)
 
-        match_radius = QDoubleSpinBox()
+        basic.addRow("", enable)
+        basic.addRow("Smooth k", smooth_k)
+        basic.addRow("Max speed", max_speed)
+        basic.addRow("Region pad", region_pad)
+        basic.addRow("Deadzone", deadzone)
+
+        outer.addWidget(basic_widget)
+
+        advanced = AdvancedSection(parent=group)
+        adv_widget = QWidget(advanced)
+        adv = self._new_form_layout(adv_widget)
+
+        grace = QSpinBox(adv_widget)
+        grace.setRange(0, 2000)
+        self._bind_spin_int("tracking_grace_ms", grace)
+
+        max_age = QSpinBox(adv_widget)
+        max_age.setRange(200, 5000)
+        max_age.setSingleStep(100)
+        self._bind_spin_int("tracking_max_detection_age_ms", max_age)
+
+        reacquire = QSpinBox(adv_widget)
+        reacquire.setRange(0, 10000)
+        reacquire.setSingleStep(250)
+        self._bind_spin_int("tracking_reacquire_anchor_ms", reacquire)
+
+        match_radius = QDoubleSpinBox(adv_widget)
         match_radius.setRange(0.05, 0.5)
         match_radius.setSingleStep(0.01)
         match_radius.setDecimals(2)
-        match_radius.setValue(self._state.tracking_match_radius)
-        match_radius.valueChanged.connect(
-            lambda value: self._set_attr("tracking_match_radius", float(value))
-        )
+        self._bind_spin_float("tracking_match_radius", match_radius)
 
-        switch_frames = QSpinBox()
+        switch_frames = QSpinBox(adv_widget)
         switch_frames.setRange(1, 12)
-        switch_frames.setValue(self._state.tracking_switch_frames)
-        switch_frames.valueChanged.connect(lambda value: self._set_attr("tracking_switch_frames", int(value)))
+        self._bind_spin_int("tracking_switch_frames", switch_frames)
 
-        switch_margin = QDoubleSpinBox()
+        switch_margin = QDoubleSpinBox(adv_widget)
         switch_margin.setRange(0.0, 0.5)
         switch_margin.setSingleStep(0.01)
         switch_margin.setDecimals(2)
-        switch_margin.setValue(self._state.tracking_switch_margin)
-        switch_margin.valueChanged.connect(
-            lambda value: self._set_attr("tracking_switch_margin", float(value))
-        )
+        self._bind_spin_float("tracking_switch_margin", switch_margin)
 
-        outlier_jump = QDoubleSpinBox()
+        outlier_jump = QDoubleSpinBox(adv_widget)
         outlier_jump.setRange(0.0, 0.75)
         outlier_jump.setSingleStep(0.01)
         outlier_jump.setDecimals(2)
-        outlier_jump.setValue(self._state.tracking_outlier_center_jump)
-        outlier_jump.valueChanged.connect(
-            lambda value: self._set_attr("tracking_outlier_center_jump", float(value))
-        )
+        self._bind_spin_float("tracking_outlier_center_jump", outlier_jump)
 
-        outlier_area = QDoubleSpinBox()
+        outlier_area = QDoubleSpinBox(adv_widget)
         outlier_area.setRange(1.1, 10.0)
         outlier_area.setSingleStep(0.1)
         outlier_area.setDecimals(1)
-        outlier_area.setValue(self._state.tracking_outlier_area_ratio)
-        outlier_area.valueChanged.connect(
-            lambda value: self._set_attr("tracking_outlier_area_ratio", float(value))
-        )
+        self._bind_spin_float("tracking_outlier_area_ratio", outlier_area)
 
-        layout.addRow("", enable)
-        layout.addRow("Grace (ms)", grace)
-        layout.addRow("Max Detect Age", max_age)
-        layout.addRow("Reacquire (ms)", reacquire)
-        layout.addRow("Smooth k", smooth_k)
-        layout.addRow("Max speed", max_speed)
-        layout.addRow("Region pad", region_pad)
-        layout.addRow("Deadzone", deadzone)
-        layout.addRow("Match radius", match_radius)
-        layout.addRow("Switch frames", switch_frames)
-        layout.addRow("Switch margin", switch_margin)
-        layout.addRow("Outlier jump", outlier_jump)
-        layout.addRow("Outlier area", outlier_area)
+        adv.addRow("Grace (ms)", grace)
+        adv.addRow("Max Detect Age", max_age)
+        adv.addRow("Reacquire (ms)", reacquire)
+        adv.addRow("Match radius", match_radius)
+        adv.addRow("Switch frames", switch_frames)
+        adv.addRow("Switch margin", switch_margin)
+        adv.addRow("Outlier jump", outlier_jump)
+        adv.addRow("Outlier area", outlier_area)
+
+        advanced.body_layout.addWidget(adv_widget)
+        outer.addWidget(advanced)
 
         return group
 
-    def _apply_resolution(self, label: str) -> None:
-        if label not in self._resolution_presets:
-            return
-        width, height = self._resolution_presets[label]
-        self._set_attr("input_width", width)
-        self._set_attr("input_height", height)
-
-    def _apply_downscale(self, label: str) -> None:
-        if label not in self._downscale_presets:
-            return
-        self._set_attr("detection_downscale", float(self._downscale_presets[label]))
-
-    def _apply_search_downscale(self, label: str) -> None:
-        if label not in self._search_downscale_presets:
-            return
-        self._set_attr("detection_search_downscale", float(self._search_downscale_presets[label]))
-
-    def _handle_start(self) -> None:
-        if self._on_start_camera:
-            self._on_start_camera(self.get_controls_snapshot())
-
-    def _handle_stop(self) -> None:
-        if self._on_stop_camera:
-            self._on_stop_camera()
-
-    def _handle_restart(self) -> None:
-        if self._on_restart_camera:
-            self._on_restart_camera(self.get_controls_snapshot())
-
-    def _handle_detection_toggle(self, value: bool) -> None:
-        self._set_attr("detection_enable", bool(value))
-        if self._on_toggle_detection:
-            self._on_toggle_detection(self.get_controls_snapshot())
-
-    def _handle_restart_detection(self) -> None:
-        if self._on_restart_detection:
-            self._on_restart_detection(self.get_controls_snapshot())
-
-    def _handle_toggle_output_window(self) -> None:
-        if self._on_toggle_output_window:
-            self._on_toggle_output_window()
-
     def _build_autoframe_group(self) -> QGroupBox:
-        group = QGroupBox("Auto-frame")
-        layout = QFormLayout(group)
+        group, outer = self._create_category_group("Auto-frame", "autoframe")
 
-        enable = QCheckBox("Enable")
-        enable.setChecked(self._state.autoframe_enable)
-        enable.toggled.connect(lambda value: self._set_attr("autoframe_enable", bool(value)))
+        basic_widget = QWidget(group)
+        basic = self._new_form_layout(basic_widget)
 
-        zoom = QDoubleSpinBox()
+        enable = QCheckBox("Enable", basic_widget)
+        self._bind_checkbox("autoframe_enable", enable)
+
+        zoom = QDoubleSpinBox(basic_widget)
         zoom.setRange(1.0, 3.0)
         zoom.setSingleStep(0.05)
         zoom.setDecimals(2)
-        zoom.setValue(self._state.autoframe_zoom)
-        zoom.valueChanged.connect(lambda value: self._set_attr("autoframe_zoom", float(value)))
+        self._bind_spin_float("autoframe_zoom", zoom)
 
-        smart_zoom = QCheckBox("Smart Zoom")
-        smart_zoom.setChecked(self._state.autoframe_smart_zoom_enable)
+        smart_zoom = QCheckBox("Smart Zoom", basic_widget)
         smart_zoom.setToolTip(
-            "When enabled, Zoom sets desired face size; the crop zoom auto-adjusts with distance."
+            "When enabled, Zoom sets desired face size; crop zoom auto-adjusts with distance."
         )
-        smart_zoom.toggled.connect(
-            lambda value: self._set_attr("autoframe_smart_zoom_enable", bool(value))
-        )
+        self._bind_checkbox("autoframe_smart_zoom_enable", smart_zoom)
 
-        follow_speed = QDoubleSpinBox()
+        follow_speed = QDoubleSpinBox(basic_widget)
         follow_speed.setRange(0.1, 1.0)
         follow_speed.setSingleStep(0.05)
         follow_speed.setDecimals(2)
-        follow_speed.setValue(self._state.autoframe_follow_speed)
-        follow_speed.setToolTip("0.1 = very slow drift, 1.0 = fast follow (minimal lag)")
-        follow_speed.valueChanged.connect(lambda value: self._set_attr("autoframe_follow_speed", float(value)))
+        follow_speed.setToolTip("0.1 = slow drift, 1.0 = fast follow")
+        self._bind_spin_float("autoframe_follow_speed", follow_speed)
 
-        zoom_speed = QDoubleSpinBox()
-        zoom_speed.setRange(0.1, 1.0)
-        zoom_speed.setSingleStep(0.05)
-        zoom_speed.setDecimals(2)
-        zoom_speed.setValue(self._state.autoframe_zoom_speed)
-        zoom_speed.setToolTip("0.1 = very slow drift, 1.0 = fast follow (minimal lag)")
-        zoom_speed.valueChanged.connect(lambda value: self._set_attr("autoframe_zoom_speed", float(value)))
-
-        deadzone = QDoubleSpinBox()
+        deadzone = QDoubleSpinBox(basic_widget)
         deadzone.setRange(0.0, 0.5)
         deadzone.setSingleStep(0.01)
         deadzone.setDecimals(2)
-        deadzone.setValue(self._state.autoframe_deadzone)
-        deadzone.valueChanged.connect(lambda value: self._set_attr("autoframe_deadzone", float(value)))
+        self._bind_spin_float("autoframe_deadzone", deadzone)
 
-        offset_x = QDoubleSpinBox()
-        offset_x.setRange(-0.5, 0.5)
-        offset_x.setSingleStep(0.01)
-        offset_x.setDecimals(2)
-        offset_x.setValue(self._state.autoframe_offset_x)
-        offset_x.valueChanged.connect(lambda value: self._set_attr("autoframe_offset_x", float(value)))
-
-        offset_y = QDoubleSpinBox()
+        offset_y = QDoubleSpinBox(basic_widget)
         offset_y.setRange(-0.5, 0.5)
         offset_y.setSingleStep(0.01)
         offset_y.setDecimals(2)
-        offset_y.setValue(self._state.autoframe_offset_y)
-        offset_y.valueChanged.connect(lambda value: self._set_attr("autoframe_offset_y", float(value)))
+        self._bind_spin_float("autoframe_offset_y", offset_y)
 
-        target = QComboBox()
+        target = QComboBox(basic_widget)
         target.addItems(["center", "nose"])
-        target.setCurrentText(self._state.autoframe_target)
-        target.currentTextChanged.connect(lambda value: self._set_attr("autoframe_target", str(value)))
+        self._bind_combo_text("autoframe_target", target)
 
-        layout.addRow("", enable)
-        layout.addRow("Zoom", zoom)
-        layout.addRow("", smart_zoom)
-        layout.addRow("Follow Speed", follow_speed)
-        layout.addRow("Zoom Speed", zoom_speed)
-        layout.addRow("Deadzone", deadzone)
-        layout.addRow("Offset X", offset_x)
-        layout.addRow("Offset Y", offset_y)
-        layout.addRow("Target", target)
+        basic.addRow("", enable)
+        basic.addRow("Zoom", zoom)
+        basic.addRow("", smart_zoom)
+        basic.addRow("Follow Speed", follow_speed)
+        basic.addRow("Deadzone", deadzone)
+        basic.addRow("Offset Y", offset_y)
+        basic.addRow("Target", target)
+
+        outer.addWidget(basic_widget)
+
+        advanced = AdvancedSection(parent=group)
+        adv_widget = QWidget(advanced)
+        adv = self._new_form_layout(adv_widget)
+
+        zoom_speed = QDoubleSpinBox(adv_widget)
+        zoom_speed.setRange(0.1, 1.0)
+        zoom_speed.setSingleStep(0.05)
+        zoom_speed.setDecimals(2)
+        zoom_speed.setToolTip("0.1 = slow drift, 1.0 = fast follow")
+        self._bind_spin_float("autoframe_zoom_speed", zoom_speed)
+
+        offset_x = QDoubleSpinBox(adv_widget)
+        offset_x.setRange(-0.5, 0.5)
+        offset_x.setSingleStep(0.01)
+        offset_x.setDecimals(2)
+        self._bind_spin_float("autoframe_offset_x", offset_x)
+
+        adv.addRow("Zoom Speed", zoom_speed)
+        adv.addRow("Offset X", offset_x)
+
+        advanced.body_layout.addWidget(adv_widget)
+        outer.addWidget(advanced)
 
         return group
 
     def _build_censor_group(self) -> QGroupBox:
-        group = QGroupBox("Censor")
-        layout = QFormLayout(group)
+        group, outer = self._create_category_group("Censor", "censor")
 
-        enable = QCheckBox("Enable")
-        enable.setChecked(self._state.censor_enable)
-        enable.toggled.connect(lambda value: self._set_attr("censor_enable", bool(value)))
+        basic_widget = QWidget(group)
+        basic = self._new_form_layout(basic_widget)
 
-        mode = QComboBox()
+        enable = QCheckBox("Enable", basic_widget)
+        self._bind_checkbox("censor_enable", enable)
+
+        mode = QComboBox(basic_widget)
         mode.addItems(["face", "eyes", "mouth", "eyes_mouth"])
-        mode.setCurrentText(self._state.censor_mode)
-        mode.currentTextChanged.connect(lambda value: self._set_attr("censor_mode", str(value)))
+        self._bind_combo_text("censor_mode", mode)
 
-        method = QComboBox()
+        method = QComboBox(basic_widget)
         method.addItems(["blur", "pixelate", "solid"])
-        if self._state.censor_method == "bar":
-            self._set_attr("censor_method", "solid")
-        method.setCurrentText(self._state.censor_method)
-        method.currentTextChanged.connect(lambda value: self._set_attr("censor_method", str(value)))
+        self._bind_combo_text("censor_method", method)
 
-        shape = QComboBox()
-        shape.addItems(["rect", "oval"])
-        shape.setCurrentText(self._state.censor_shape)
-        shape.currentTextChanged.connect(lambda value: self._set_attr("censor_shape", str(value)))
-
-        strength = QDoubleSpinBox()
+        strength = QDoubleSpinBox(basic_widget)
         strength.setRange(1.0, 50.0)
         strength.setSingleStep(1.0)
         strength.setDecimals(1)
-        strength.setValue(self._state.censor_strength)
-        strength.valueChanged.connect(lambda value: self._set_attr("censor_strength", float(value)))
+        self._bind_spin_float("censor_strength", strength)
 
-        padding = QDoubleSpinBox()
+        padding = QDoubleSpinBox(basic_widget)
         padding.setRange(0.0, 0.5)
         padding.setSingleStep(0.01)
         padding.setDecimals(2)
-        padding.setValue(self._state.censor_padding)
-        padding.valueChanged.connect(lambda value: self._set_attr("censor_padding", float(value)))
+        self._bind_spin_float("censor_padding", padding)
 
-        layout.addRow("", enable)
-        layout.addRow("Mode", mode)
-        layout.addRow("Method", method)
-        layout.addRow("Shape", shape)
-        layout.addRow("Strength", strength)
-        layout.addRow("Padding", padding)
+        basic.addRow("", enable)
+        basic.addRow("Mode", mode)
+        basic.addRow("Method", method)
+        basic.addRow("Strength", strength)
+        basic.addRow("Padding", padding)
+
+        outer.addWidget(basic_widget)
+
+        advanced = AdvancedSection(parent=group)
+        adv_widget = QWidget(advanced)
+        adv = self._new_form_layout(adv_widget)
+
+        shape = QComboBox(adv_widget)
+        shape.addItems(["rect", "oval"])
+        self._bind_combo_text("censor_shape", shape)
+
+        adv.addRow("Shape", shape)
+
+        advanced.body_layout.addWidget(adv_widget)
+        outer.addWidget(advanced)
 
         return group
 
     def _build_debug_group(self) -> QGroupBox:
-        group = QGroupBox("Debug")
-        layout = QVBoxLayout(group)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(6)
+        group, outer = self._create_category_group("Debug", "debug")
 
-        grid_container = QWidget(group)
+        basic_widget = QWidget(group)
+        basic_layout = QVBoxLayout(basic_widget)
+        basic_layout.setContentsMargins(0, 0, 0, 0)
+        basic_layout.setSpacing(6)
+
+        grid_container = QWidget(basic_widget)
         grid = QGridLayout(grid_container)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(8)
@@ -675,9 +1170,8 @@ class ControlsWidget(QWidget):
 
         def make_toggle(attr: str, tip: str) -> QCheckBox:
             box = QCheckBox("")
-            box.setChecked(bool(getattr(self._state, attr)))
             box.setToolTip(tip)
-            box.toggled.connect(lambda value, name=attr: self._set_attr(name, bool(value)))
+            self._bind_checkbox(attr, box)
             return box
 
         preview_row = QLabel("Preview")
@@ -714,55 +1208,96 @@ class ControlsWidget(QWidget):
         for col, attr in enumerate(output_attrs, start=1):
             grid.addWidget(make_toggle(attr, f"Output: {columns[col - 1][1]}"), 2, col)
 
-        output_button = QPushButton("Output Window")
+        output_button = QPushButton("Output Window", basic_widget)
         output_button.setToolTip("Show/Hide clean program output window for OBS capture")
         output_button.clicked.connect(self._handle_toggle_output_window)
 
-        output_resizable = QCheckBox("Output Resizable")
-        output_resizable.setChecked(self._state.output_window_resizable)
+        basic_layout.addWidget(grid_container)
+        basic_layout.addWidget(output_button)
+        basic_layout.addWidget(self._ui_fps_label)
+
+        outer.addWidget(basic_widget)
+
+        advanced = AdvancedSection(parent=group)
+        adv_widget = QWidget(advanced)
+        adv_layout = QVBoxLayout(adv_widget)
+        adv_layout.setContentsMargins(0, 0, 0, 0)
+        adv_layout.setSpacing(6)
+
+        output_resizable = QCheckBox("Output Resizable", adv_widget)
         output_resizable.setToolTip(
             "Allow the output window to be resized and scale content while keeping aspect ratio."
         )
-        output_resizable.toggled.connect(
-            lambda value: self._set_attr("output_window_resizable", bool(value))
-        )
+        self._bind_checkbox("output_window_resizable", output_resizable)
 
-        output_scale_label = QLabel(f"Output Scale: {int(self._state.output_window_scale_percent)}%")
-        output_scale = QSlider(Qt.Horizontal)
+        output_scale_label = QLabel("Output Scale: --", adv_widget)
+        output_scale = QSlider(Qt.Horizontal, adv_widget)
         output_scale.setRange(25, 200)
         output_scale.setSingleStep(5)
         output_scale.setPageStep(10)
-        output_scale.setValue(int(self._state.output_window_scale_percent))
-        output_scale.setToolTip("Scale the output window size relative to source frame dimensions.")
+        output_scale.setToolTip("Scale output window size relative to source frame dimensions.")
+        self._bind_output_scale(output_scale, output_scale_label)
 
-        def on_output_scale_changed(value: int) -> None:
-            value_i = int(value)
-            self._set_attr("output_window_scale_percent", value_i)
-            output_scale_label.setText(f"Output Scale: {value_i}%")
-
-        output_scale.valueChanged.connect(on_output_scale_changed)
-
-        output_on_top = QCheckBox("Output Always On Top")
-        output_on_top.setChecked(self._state.output_window_always_on_top)
+        output_on_top = QCheckBox("Output Always On Top", adv_widget)
         output_on_top.setToolTip("Keep the output window above other windows.")
-        output_on_top.toggled.connect(
-            lambda value: self._set_attr("output_window_always_on_top", bool(value))
-        )
+        self._bind_checkbox("output_window_always_on_top", output_on_top)
 
-        output_click_through = QCheckBox("Output Click-Through")
-        output_click_through.setChecked(self._state.output_window_click_through)
+        output_click_through = QCheckBox("Output Click-Through", adv_widget)
         output_click_through.setToolTip("Make the output window ignore mouse input.")
-        output_click_through.toggled.connect(
-            lambda value: self._set_attr("output_window_click_through", bool(value))
-        )
+        self._bind_checkbox("output_window_click_through", output_click_through)
 
-        layout.addWidget(grid_container)
-        layout.addWidget(output_resizable)
-        layout.addWidget(output_scale_label)
-        layout.addWidget(output_scale)
-        layout.addWidget(output_on_top)
-        layout.addWidget(output_click_through)
-        layout.addWidget(output_button)
-        layout.addWidget(self._ui_fps_label)
+        adv_layout.addWidget(output_resizable)
+        adv_layout.addWidget(output_scale_label)
+        adv_layout.addWidget(output_scale)
+        adv_layout.addWidget(output_on_top)
+        adv_layout.addWidget(output_click_through)
+
+        advanced.body_layout.addWidget(adv_widget)
+        outer.addWidget(advanced)
 
         return group
+
+    def _set_combo_text(self, combo: QComboBox, text: str) -> None:
+        idx = combo.findText(text)
+        if idx < 0:
+            combo.addItem(text)
+            idx = combo.findText(text)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+
+    def _label_for_mapped_value(self, value: object, mapping: dict[str, object]) -> Optional[str]:
+        for label, mapped in mapping.items():
+            if mapped == value:
+                return label
+            if isinstance(mapped, float):
+                try:
+                    if abs(float(mapped) - float(value)) <= 1e-6:
+                        return label
+                except Exception:
+                    continue
+        return None
+
+    def _handle_start(self) -> None:
+        if self._on_start_camera:
+            self._on_start_camera(self.get_controls_snapshot())
+
+    def _handle_stop(self) -> None:
+        if self._on_stop_camera:
+            self._on_stop_camera()
+
+    def _handle_restart(self) -> None:
+        if self._on_restart_camera:
+            self._on_restart_camera(self.get_controls_snapshot())
+
+    def _handle_detection_toggle(self, value: bool) -> None:
+        self._set_attr("detection_enable", bool(value))
+        if self._on_toggle_detection:
+            self._on_toggle_detection(self.get_controls_snapshot())
+
+    def _handle_restart_detection(self) -> None:
+        if self._on_restart_detection:
+            self._on_restart_detection(self.get_controls_snapshot())
+
+    def _handle_toggle_output_window(self) -> None:
+        if self._on_toggle_output_window:
+            self._on_toggle_output_window()

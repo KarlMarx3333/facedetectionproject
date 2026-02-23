@@ -8,6 +8,9 @@ A Python desktop app that captures webcam video, runs MediaPipe Face Landmarker,
 - Tracking + smoothing for a stable primary face
 - Auto-framing controls (zoom, smart zoom, follow speed, zoom speed, offsets, deadzone, target)
 - Censoring: face / eyes / mouth / eyes_mouth with blur, pixelate, or solid; rect/oval shapes
+- Restore Defaults (global and per-category)
+- Basic/Advanced sections per control category
+- Effect presets for Auto-frame + Censor (Apply / Save / Save As / Delete)
 - Debug overlays with independent Preview/Output toggles (overlay, text, landmarks, bbox, tracked, regions, crop, deadzone, target, censor)
 - Borderless Output Window for OBS capture
 
@@ -35,6 +38,11 @@ python -m face_app.app
 ```
 
 ## Controls Overview
+
+- Global **Restore Defaults** resets all controls at once.
+- Each category includes a per-category **Restore** button.
+- Categories are split into always-visible **Basic** settings and collapsible **Advanced** settings.
+- **Presets** affect only Auto-frame + Censor settings and persist across restarts.
 
 ### Input
 - Device index, resolution, FPS

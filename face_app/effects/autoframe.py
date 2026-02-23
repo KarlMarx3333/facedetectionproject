@@ -8,7 +8,7 @@ from typing import Optional, Tuple
 from .base import Effect
 from ..core.pipeline_state import PipelineState
 from ..core.pipeline_types import FrameContext, FramePacket
-from ..detection.landmark_indices import LEFT_EYE_IDX, RIGHT_EYE_IDX
+from ..detection.landmark_indices import FACE_BOTTOM_IDX, FACE_TOP_IDX
 from ..detection.types import FaceDetection
 from ..tracking.face_tracker import TrackedFaceState
 
@@ -31,10 +31,8 @@ class AutoframeEffect(Effect):
         self._ch_px = 0.0
         self._last_face_ms: Optional[int] = None
         self._smart_prev_enabled = False
-        self._smart_ref_eye_px: Optional[float] = None
-        self._smart_ref_bbox_px: Optional[float] = None
-        self._smart_eye_px_sm: Optional[float] = None
-        self._smart_bbox_px_sm: Optional[float] = None
+        self._smart_ref_face_h_px: Optional[float] = None
+        self._smart_face_h_px_sm: Optional[float] = None
         self._smart_last_zoom = 1.0
 
     def apply(self, packet: FramePacket, ctx: FrameContext, state: PipelineState, controls) -> FramePacket:
@@ -69,50 +67,30 @@ class AutoframeEffect(Effect):
         zoom_setting = max(1.0, float(getattr(controls, "autoframe_zoom", 1.0)))
 
         if smart and not self._smart_prev_enabled:
-            self._smart_ref_eye_px = None
-            self._smart_ref_bbox_px = None
-            self._smart_eye_px_sm = None
-            self._smart_bbox_px_sm = None
+            self._smart_ref_face_h_px = None
+            self._smart_face_h_px_sm = None
             self._smart_last_zoom = zoom_setting
 
         zoom_request = zoom_setting
         if smart:
             if face_visible:
                 face_for_measure = select_face_for_measure(state)
-                eye_px = None
-                bbox_px = None
+                face_h_px = None
                 if face_for_measure is not None:
-                    eye_px = compute_eye_distance_px(face_for_measure, width, height)
-                    bbox_px = compute_bbox_scale_px(face_for_measure, width, height)
+                    face_h_px = compute_face_height_px(face_for_measure, width, height)
 
-                if eye_px is not None:
-                    if self._smart_eye_px_sm is None:
-                        self._smart_eye_px_sm = eye_px
+                if face_h_px is not None:
+                    if self._smart_face_h_px_sm is None:
+                        self._smart_face_h_px_sm = face_h_px
                     else:
-                        self._smart_eye_px_sm = exp_smooth_scalar(
-                            self._smart_eye_px_sm, eye_px, 6.0, dt
+                        self._smart_face_h_px_sm = exp_smooth_scalar(
+                            self._smart_face_h_px_sm, face_h_px, 6.0, dt
                         )
-                    if self._smart_ref_eye_px is None:
-                        self._smart_ref_eye_px = self._smart_eye_px_sm
+                    if self._smart_ref_face_h_px is None:
+                        self._smart_ref_face_h_px = self._smart_face_h_px_sm
 
-                if bbox_px is not None:
-                    if self._smart_bbox_px_sm is None:
-                        self._smart_bbox_px_sm = bbox_px
-                    else:
-                        self._smart_bbox_px_sm = exp_smooth_scalar(
-                            self._smart_bbox_px_sm, bbox_px, 6.0, dt
-                        )
-                    if self._smart_ref_bbox_px is None:
-                        self._smart_ref_bbox_px = self._smart_bbox_px_sm
-
-                measure_ref = None
-                measure_cur = None
-                if self._smart_ref_eye_px is not None and self._smart_eye_px_sm is not None:
-                    measure_ref = self._smart_ref_eye_px
-                    measure_cur = self._smart_eye_px_sm
-                elif self._smart_ref_bbox_px is not None and self._smart_bbox_px_sm is not None:
-                    measure_ref = self._smart_ref_bbox_px
-                    measure_cur = self._smart_bbox_px_sm
+                measure_ref = self._smart_ref_face_h_px
+                measure_cur = self._smart_face_h_px_sm
 
                 if measure_ref is not None and measure_cur is not None and measure_cur > 1e-3:
                     target_measure_px = measure_ref * zoom_setting
@@ -249,14 +227,10 @@ class AutoframeEffect(Effect):
         state.notes["autoframe_crop_px"] = (int(crop_w), int(crop_h))
         state.notes["autoframe_zoom_actual"] = float(width / max(1.0, crop_w))
         state.notes["autoframe_smart_zoom"] = smart
-        if smart and self._smart_bbox_px_sm is not None:
-            state.notes["autoframe_smart_bbox_px"] = float(self._smart_bbox_px_sm)
-        if smart and self._smart_eye_px_sm is not None:
-            state.notes["autoframe_smart_eye_px"] = float(self._smart_eye_px_sm)
-        if smart and self._smart_ref_eye_px is not None:
-            state.notes["autoframe_smart_ref_eye_px"] = float(self._smart_ref_eye_px)
-        if smart and self._smart_ref_bbox_px is not None:
-            state.notes["autoframe_smart_ref_bbox_px"] = float(self._smart_ref_bbox_px)
+        if smart and self._smart_face_h_px_sm is not None:
+            state.notes["autoframe_smart_face_h_px"] = float(self._smart_face_h_px_sm)
+        if smart and self._smart_ref_face_h_px is not None:
+            state.notes["autoframe_smart_ref_face_h_px"] = float(self._smart_ref_face_h_px)
 
         return packet
 
@@ -323,42 +297,22 @@ def select_face_for_measure(state: PipelineState) -> Optional[FaceDetection]:
     return largest_face(detections.faces)
 
 
-def _mean_landmark(
-    landmarks: list[Tuple[float, float]],
-    idx_list: list[int],
-) -> Optional[Tuple[float, float]]:
-    xs = []
-    ys = []
-    for idx in idx_list:
-        if 0 <= idx < len(landmarks):
-            x, y = landmarks[idx]
-            xs.append(x)
-            ys.append(y)
-    if not xs:
-        return None
-    return (sum(xs) / len(xs), sum(ys) / len(ys))
+def compute_face_height_px(face: FaceDetection, width: int, height: int) -> Optional[float]:
+    epsilon = 1.0
+    landmarks = face.landmarks_2d
+    if landmarks:
+        if FACE_TOP_IDX < len(landmarks) and FACE_BOTTOM_IDX < len(landmarks):
+            top = landmarks[FACE_TOP_IDX]
+            bottom = landmarks[FACE_BOTTOM_IDX]
+            dy_px = (bottom[1] - top[1]) * float(height)
+            if dy_px > epsilon:
+                return dy_px
 
-
-def compute_eye_distance_px(face: FaceDetection, width: int, height: int) -> Optional[float]:
-    if not face.landmarks_2d:
-        return None
-    left = _mean_landmark(face.landmarks_2d, LEFT_EYE_IDX)
-    right = _mean_landmark(face.landmarks_2d, RIGHT_EYE_IDX)
-    if left is None or right is None:
-        return None
-    dx = (right[0] - left[0]) * float(width)
-    dy = (right[1] - left[1]) * float(height)
-    dist = math.hypot(dx, dy)
-    if dist <= 0.0:
-        return None
-    return dist
-
-
-def compute_bbox_scale_px(face: FaceDetection, width: int, height: int) -> float:
-    _, _, w_norm, h_norm = face.bbox_norm
-    w_px = max(1.0, w_norm * float(width))
-    h_px = max(1.0, h_norm * float(height))
-    return math.sqrt(max(1.0, w_px * h_px))
+    _, _, _, h_norm = face.bbox_norm
+    h_px = h_norm * float(height)
+    if h_px > epsilon:
+        return h_px
+    return None
 
 
 def nose_from_state(state: PipelineState) -> Optional[Tuple[float, float]]:
